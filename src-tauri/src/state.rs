@@ -1,0 +1,148 @@
+use std::path::{Path, PathBuf};
+
+use cloud_shell_cli::config::AppConfig;
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardSnapshot {
+    pub brand_name: String,
+    pub primary_color: String,
+    pub custom_css: String,
+    pub cpu_usage: f32,
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub disk_used: u64,
+    pub disk_total: u64,
+    pub storage_status: String,
+    pub tunnel_status: String,
+    pub tunnel_url: Option<String>,
+    pub tunnel_backend: String,
+    pub tunnel_details: String,
+    pub daemon_status: String,
+    pub explorer_status: String,
+}
+
+#[derive(Clone)]
+pub struct DashboardState {
+    custom_css_path: PathBuf,
+    snapshot: std::sync::Arc<std::sync::Mutex<DashboardSnapshot>>,
+}
+
+impl DashboardState {
+    pub fn new(brand_name: String, primary_color: String, custom_css_path: PathBuf, custom_css: String) -> Self {
+        Self {
+            custom_css_path,
+            snapshot: std::sync::Arc::new(std::sync::Mutex::new(DashboardSnapshot {
+                brand_name,
+                primary_color,
+                custom_css,
+                cpu_usage: 0.0,
+                memory_used: 0,
+                memory_total: 0,
+                disk_used: 0,
+                disk_total: 0,
+                storage_status: "starting".to_string(),
+                tunnel_status: "starting".to_string(),
+                tunnel_url: None,
+                tunnel_backend: "mock".to_string(),
+                tunnel_details: "waiting for tunnel backend".to_string(),
+                daemon_status: "starting".to_string(),
+                explorer_status: "starting".to_string(),
+            })),
+        }
+    }
+
+    pub fn snapshot(&self) -> DashboardSnapshot {
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .expect("dashboard state should lock")
+            .clone();
+
+        if let Ok(custom_css) = std::fs::read_to_string(&self.custom_css_path) {
+            snapshot.custom_css = custom_css;
+        }
+
+        snapshot
+    }
+
+    pub fn update<F>(&self, update: F)
+    where
+        F: FnOnce(&mut DashboardSnapshot),
+    {
+        let mut guard = self.snapshot.lock().expect("dashboard state should lock");
+        update(&mut guard);
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SettingsSnapshot {
+    pub enabled: bool,
+    pub custom_css_path: String,
+    pub cloud_config_path: String,
+    pub schema_paths: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct SettingsState {
+    project_root: PathBuf,
+    snapshot: std::sync::Arc<std::sync::Mutex<SettingsSnapshot>>,
+}
+
+impl SettingsState {
+    pub fn new(project_root: PathBuf, config: &AppConfig) -> Self {
+        let snapshot = SettingsSnapshot {
+            enabled: environment_is_development(&project_root),
+            custom_css_path: config.custom_css_path.to_string_lossy().to_string(),
+            cloud_config_path: "cloud.config.json".to_string(),
+            schema_paths: config
+                .schema_paths
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect(),
+        };
+
+        Self {
+            project_root,
+            snapshot: std::sync::Arc::new(std::sync::Mutex::new(snapshot)),
+        }
+    }
+
+    pub fn snapshot(&self) -> SettingsSnapshot {
+        self.snapshot
+            .lock()
+            .expect("settings state should lock")
+            .clone()
+    }
+
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    pub fn update_schema_paths(&self, schema_paths: Vec<String>) {
+        let mut guard = self.snapshot.lock().expect("settings state should lock");
+        guard.schema_paths = schema_paths;
+    }
+}
+
+fn environment_is_development(project_root: &Path) -> bool {
+    let env_path = project_root.join(".env");
+    let contents = match std::fs::read_to_string(env_path) {
+        Ok(contents) => contents,
+        Err(_) => return false,
+    };
+
+    contents.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+
+        match trimmed.split_once('=') {
+            Some((key, value)) if key.trim() == "ENVIRONMENT" => {
+                value.trim().trim_matches('"').eq_ignore_ascii_case("development")
+            }
+            _ => false,
+        }
+    })
+}

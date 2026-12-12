@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tracks",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "album_id": {
+      "type": "string"
+    },
+    "artist_id": {
+      "type": "string"
+    },
+    "duration_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "track_number": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "audio_url": {
+      "type": "string"
+    },
+    "explicit": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "id",
+    "name"
+  ],
+  "additionalProperties": false
+}

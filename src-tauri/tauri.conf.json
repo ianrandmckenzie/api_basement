@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "api_basement Desktop",
+  "version": "0.1.0",
+  "identifier": "dev.cloudshell.desktop",
+  "build": {
+    "frontendDist": "frontend-dist"
+  },
+  "bundle": {
+    "icon": [
+      "icons/icon.svg"
+    ]
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "api_basement",
+        "url": "index.html",
+        "width": 1280,
+        "height": 860,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "branding": {
+    "name": "api_basement",
+    "primary_color": "#0ea5e9",
+    "logo_path": "assets/logo.svg"
+  },
+  "custom_css_path": "styles/custom.css",
+  "schema_paths": [
+    "schemas/users.schema.json",
+    "schemas/artists.schema.json",
+    "schemas/albums.schema.json",
+    "schemas/tracks.schema.json",
+    "schemas/playlists.schema.json",
+    "schemas/playlist_items.schema.json"
+  ],
+  "custom_endpoints": [
+    {
+      "method": "GET",
+      "path": "/api/v1/tracks/recent",
+      "sql_query": "SELECT id, name, created_at FROM tracks ORDER BY created_at DESC LIMIT 10;"
+    }
+  ],
+  "tunnel": {
+    "domain": "your-domain.com",
+    "subdomain": "cloud-shell"
+  }
+}

@@ -1,0 +1,43 @@
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+Thumbs.db
+Desktop.ini
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+cloud.config.json
+schemas/
+
+# Local state, secrets, and generated databases
+.cloud-shell/
+*.secret
+*.sqlite
+*.sqlite3
+*.db
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and runtime output
+*.log
+.cache/
+
+# Build output
+target/
+dist/
+frontend-dist/
+build/
+
+# Python cache used by project scripts
+__pycache__/
+*.py[cod]
