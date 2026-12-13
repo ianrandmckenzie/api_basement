@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use cloud_shell_cli::config::AppConfig;
+use api_basement::config::AppConfig;
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]

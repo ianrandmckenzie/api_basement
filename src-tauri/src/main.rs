@@ -4,9 +4,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cloud_shell_cli::config::AppConfig;
-use cloud_shell_cli::server;
-use cloud_shell_cli::tunnel::{self, TunnelConfig};
+use api_basement::config::AppConfig;
+use api_basement::server;
+use api_basement::tunnel::{self, TunnelConfig};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};

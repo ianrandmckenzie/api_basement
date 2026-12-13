@@ -41,3 +41,6 @@ build/
 # Python cache used by project scripts
 __pycache__/
 *.py[cod]
+
+# Misc
+scratchpad.md

@@ -5,9 +5,9 @@ use tauri::State;
 
 use crate::explorer::{ExplorerCatalogSnapshot, ExplorerState};
 use crate::state::{DashboardSnapshot, DashboardState, SettingsSnapshot, SettingsState};
-use cloud_shell_cli::workspace;
-use cloud_shell_cli::auth::AuthManager;
-use cloud_shell_cli::config::AppConfig;
+use api_basement::workspace;
+use api_basement::auth::AuthManager;
+use api_basement::config::AppConfig;
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
