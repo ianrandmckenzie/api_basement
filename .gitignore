@@ -20,6 +20,7 @@ schemas/
 *.sqlite
 *.sqlite3
 *.db
+styles/custom.css
 
 # Editors and IDEs
 .vscode/
