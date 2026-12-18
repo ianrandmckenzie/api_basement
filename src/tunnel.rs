@@ -69,7 +69,12 @@ impl TunnelConnection {
         }
     }
 
-    pub fn with_child(external_url: String, backend_label: String, details: String, child: tokio::process::Child) -> Self {
+    pub fn with_child(
+        external_url: String,
+        backend_label: String,
+        details: String,
+        child: tokio::process::Child,
+    ) -> Self {
         Self {
             status: TunnelStatus {
                 state: "connected".to_string(),
@@ -102,7 +107,11 @@ impl std::error::Error for TunnelError {}
 pub trait TunnelBackend: Send + Sync + 'static {
     fn label(&self) -> String;
 
-    async fn connect(&self, config: &TunnelConfig, attempt: u32) -> Result<TunnelConnection, TunnelError>;
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError>;
 }
 
 #[derive(Clone, Default)]
@@ -114,11 +123,106 @@ impl TunnelBackend for MockTunnelBackend {
         "mock".to_string()
     }
 
-    async fn connect(&self, config: &TunnelConfig, _attempt: u32) -> Result<TunnelConnection, TunnelError> {
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        _attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError> {
         Ok(TunnelConnection::stable(
             format!("{}?local_port={}", config.external_url(), config.local_port),
             self.label(),
             "mock tunnel backend".to_string(),
+        ))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct LanTunnelBackend;
+
+#[async_trait]
+impl TunnelBackend for LanTunnelBackend {
+    fn label(&self) -> String {
+        "lan".to_string()
+    }
+
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        _attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError> {
+        Ok(TunnelConnection::stable(
+            format!("http://127.0.0.1:{}", config.local_port),
+            self.label(),
+            "LAN / localhost access".to_string(),
+        ))
+    }
+}
+
+#[derive(Clone)]
+pub struct TailscaleTunnelBackend {
+    hostname: Option<String>,
+}
+
+impl TailscaleTunnelBackend {
+    pub fn new(hostname: Option<String>) -> Self {
+        Self { hostname }
+    }
+}
+
+#[async_trait]
+impl TunnelBackend for TailscaleTunnelBackend {
+    fn label(&self) -> String {
+        "tailscale".to_string()
+    }
+
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        _attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError> {
+        if let Some(hostname) = self
+            .hostname
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            return Ok(TunnelConnection::stable(
+                format!("http://{hostname}:{}", config.local_port),
+                self.label(),
+                format!("Tailscale hostname: {hostname}"),
+            ));
+        }
+
+        match TokioCommand::new("tailscale")
+            .args(["ip", "-4"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+        {
+            Ok(output) if output.status.success() => {
+                let ip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !ip.is_empty() {
+                    return Ok(TunnelConnection::stable(
+                        format!("http://{ip}:{}", config.local_port),
+                        self.label(),
+                        "Tailscale IPv4 address".to_string(),
+                    ));
+                }
+            }
+            Ok(output) => {
+                return Err(TunnelError::Transient(format!(
+                    "tailscale ip failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            Err(error) => {
+                return Err(TunnelError::Transient(format!(
+                    "failed to run tailscale: {error}"
+                )));
+            }
+        }
+
+        Err(TunnelError::Transient(
+            "could not determine a Tailscale IPv4 address".to_string(),
         ))
     }
 }
@@ -144,10 +248,19 @@ impl TunnelBackend for CommandTunnelBackend {
         self.command.clone()
     }
 
-    async fn connect(&self, config: &TunnelConfig, attempt: u32) -> Result<TunnelConnection, TunnelError> {
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError> {
         let mut command = TokioCommand::new(&self.command);
+        let args = self
+            .args
+            .iter()
+            .map(|arg| arg.replace("{CLOUD_SHELL_LOCAL_PORT}", &config.local_port.to_string()))
+            .collect::<Vec<_>>();
         command
-            .args(&self.args)
+            .args(&args)
             .env("CLOUD_SHELL_LOCAL_PORT", config.local_port.to_string())
             .env("CLOUD_SHELL_EXTERNAL_URL", config.external_url())
             .env("CLOUD_SHELL_TUNNEL_ATTEMPT", attempt.to_string())
@@ -156,7 +269,10 @@ impl TunnelBackend for CommandTunnelBackend {
             .stderr(Stdio::inherit());
 
         let child = command.spawn().map_err(|error| {
-            TunnelError::Transient(format!("failed to launch tunnel command '{}': {error}", self.command))
+            TunnelError::Transient(format!(
+                "failed to launch tunnel command '{}': {error}",
+                self.command
+            ))
         })?;
 
         Ok(TunnelConnection::with_child(
@@ -171,14 +287,63 @@ impl TunnelBackend for CommandTunnelBackend {
 #[derive(Clone)]
 pub enum TunnelBackendSelection {
     Mock(MockTunnelBackend),
+    Lan(LanTunnelBackend),
+    Tailscale(TailscaleTunnelBackend),
     Command(CommandTunnelBackend),
 }
 
 impl TunnelBackendSelection {
     pub fn from_config(config: &AppConfig) -> Self {
-        match config.tunnel.command.clone() {
-            Some(command) if !command.trim().is_empty() => Self::Command(CommandTunnelBackend::new(command, config.tunnel.args.clone())),
-            _ => Self::Mock(MockTunnelBackend),
+        let mode = config
+            .tunnel
+            .mode
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match mode.as_str() {
+            "tailscale" => Self::Tailscale(TailscaleTunnelBackend::new(
+                config.tunnel.tailscale_hostname.clone(),
+            )),
+            "cloudflared" | "cloudflare" => {
+                let mut args = config.tunnel.args.clone();
+                if let Some(token) = config
+                    .tunnel
+                    .cloudflared_token
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    args = vec![
+                        "tunnel".to_string(),
+                        "--no-autoupdate".to_string(),
+                        "run".to_string(),
+                        "--token".to_string(),
+                        token.to_string(),
+                    ];
+                } else if args.is_empty() {
+                    args = vec![
+                        "tunnel".to_string(),
+                        "--url".to_string(),
+                        "http://127.0.0.1:{CLOUD_SHELL_LOCAL_PORT}".to_string(),
+                    ];
+                }
+                Self::Command(CommandTunnelBackend::new(
+                    config
+                        .tunnel
+                        .command
+                        .clone()
+                        .unwrap_or_else(|| "cloudflared".to_string()),
+                    args,
+                ))
+            }
+            "lan" | "local" => Self::Lan(LanTunnelBackend),
+            "mock" => Self::Mock(MockTunnelBackend),
+            _ => match config.tunnel.command.clone() {
+                Some(command) if !command.trim().is_empty() => Self::Command(
+                    CommandTunnelBackend::new(command, config.tunnel.args.clone()),
+                ),
+                _ => Self::Lan(LanTunnelBackend),
+            },
         }
     }
 }
@@ -188,13 +353,21 @@ impl TunnelBackend for TunnelBackendSelection {
     fn label(&self) -> String {
         match self {
             TunnelBackendSelection::Mock(backend) => backend.label(),
+            TunnelBackendSelection::Lan(backend) => backend.label(),
+            TunnelBackendSelection::Tailscale(backend) => backend.label(),
             TunnelBackendSelection::Command(backend) => backend.label(),
         }
     }
 
-    async fn connect(&self, config: &TunnelConfig, attempt: u32) -> Result<TunnelConnection, TunnelError> {
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError> {
         match self {
             TunnelBackendSelection::Mock(backend) => backend.connect(config, attempt).await,
+            TunnelBackendSelection::Lan(backend) => backend.connect(config, attempt).await,
+            TunnelBackendSelection::Tailscale(backend) => backend.connect(config, attempt).await,
             TunnelBackendSelection::Command(backend) => backend.connect(config, attempt).await,
         }
     }
@@ -218,7 +391,11 @@ impl TunnelBackend for ScriptedTunnelBackend {
         "scripted".to_string()
     }
 
-    async fn connect(&self, config: &TunnelConfig, _attempt: u32) -> Result<TunnelConnection, TunnelError> {
+    async fn connect(
+        &self,
+        config: &TunnelConfig,
+        _attempt: u32,
+    ) -> Result<TunnelConnection, TunnelError> {
         let next = self
             .sessions
             .lock()
@@ -289,7 +466,10 @@ where
 
             let _ = status_tx.send(Some(connection.status.clone()));
             if let Some(url) = &connection.status.external_url {
-                println!("Reverse tunnel ready at {} via {}", url, connection.status.backend_label);
+                println!(
+                    "Reverse tunnel ready at {} via {}",
+                    url, connection.status.backend_label
+                );
             }
 
             let drop_future = async move {
@@ -360,11 +540,19 @@ mod tests {
                 path: "/api/v1/items".to_string(),
                 sql_query: "SELECT 1;".to_string(),
             }],
+            cors_origins: vec![],
             tunnel: TunnelSettings {
                 domain: Some("example.com".to_string()),
                 subdomain: Some("demo".to_string()),
                 command: Some("cloudflared".to_string()),
-                args: vec!["tunnel".to_string(), "--url".to_string(), "http://127.0.0.1:3000".to_string()],
+                args: vec![
+                    "tunnel".to_string(),
+                    "--url".to_string(),
+                    "http://127.0.0.1:3000".to_string(),
+                ],
+                mode: None,
+                tailscale_hostname: None,
+                cloudflared_token: None,
             },
         };
 
@@ -373,6 +561,10 @@ mod tests {
                 assert_eq!(backend.label(), "cloudflared");
             }
             TunnelBackendSelection::Mock(_) => panic!("expected command-backed tunnel selection"),
+            TunnelBackendSelection::Lan(_) => panic!("expected command-backed tunnel selection"),
+            TunnelBackendSelection::Tailscale(_) => {
+                panic!("expected command-backed tunnel selection")
+            }
         }
     }
 
@@ -408,14 +600,41 @@ mod tests {
 
         let mut updates = handle.subscribe();
 
-        updates.changed().await.expect("first tunnel url should arrive");
-        assert_eq!(updates.borrow().as_ref().and_then(|status| status.external_url.as_deref()), Some("https://alpha.cloud-shell.dev?local_port=3000"));
+        updates
+            .changed()
+            .await
+            .expect("first tunnel url should arrive");
+        assert_eq!(
+            updates
+                .borrow()
+                .as_ref()
+                .and_then(|status| status.external_url.as_deref()),
+            Some("https://alpha.cloud-shell.dev?local_port=3000")
+        );
 
-        updates.changed().await.expect("disconnect should surface a starting state");
-        assert_eq!(updates.borrow().as_ref().map(|status| status.state.as_str()), Some("starting"));
+        updates
+            .changed()
+            .await
+            .expect("disconnect should surface a starting state");
+        assert_eq!(
+            updates
+                .borrow()
+                .as_ref()
+                .map(|status| status.state.as_str()),
+            Some("starting")
+        );
 
-        updates.changed().await.expect("reconnect should update the url");
-        assert_eq!(updates.borrow().as_ref().and_then(|status| status.external_url.as_deref()), Some("https://beta.cloud-shell.dev?local_port=3000"));
+        updates
+            .changed()
+            .await
+            .expect("reconnect should update the url");
+        assert_eq!(
+            updates
+                .borrow()
+                .as_ref()
+                .and_then(|status| status.external_url.as_deref()),
+            Some("https://beta.cloud-shell.dev?local_port=3000")
+        );
 
         handle.shutdown().await;
     }

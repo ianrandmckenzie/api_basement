@@ -25,7 +25,8 @@ async fn e2e_integration() {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let tempdir = tempfile::tempdir().expect("tempdir should be created");
 
-    prepare_fixture_workspace(&workspace_root, tempdir.path()).expect("fixture workspace should prepare");
+    prepare_fixture_workspace(&workspace_root, tempdir.path())
+        .expect("fixture workspace should prepare");
 
     let binary = PathBuf::from(env!("CARGO_BIN_EXE_api_basement"));
     let token = setup_token(&binary, tempdir.path());
@@ -64,7 +65,10 @@ async fn e2e_integration() {
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
             .multipart(
                 reqwest::multipart::Form::new()
-                    .text("metadata", json!({"id": format!("{index:04}"), "name": metadata_name}).to_string())
+                    .text(
+                        "metadata",
+                        json!({"id": format!("{index:04}"), "name": metadata_name}).to_string(),
+                    )
                     .part(
                         "file",
                         reqwest::multipart::Part::bytes(payload.clone())
@@ -77,7 +81,11 @@ async fn e2e_integration() {
             .await
             .expect("upload request should succeed");
 
-        assert!(response.status().is_success(), "upload {index} failed: {}", response.status());
+        assert!(
+            response.status().is_success(),
+            "upload {index} failed: {}",
+            response.status()
+        );
 
         let body: Value = response.json().await.expect("response should be json");
         let payload_path = body
@@ -86,7 +94,10 @@ async fn e2e_integration() {
             .expect("payload path should be present");
 
         let stored_bytes = fs::read(payload_path).expect("payload should exist on disk");
-        assert_eq!(stored_bytes, payload, "payload mismatch for request {index}");
+        assert_eq!(
+            stored_bytes, payload,
+            "payload mismatch for request {index}"
+        );
     }
 
     drop(daemon);
@@ -122,7 +133,10 @@ fn prepare_fixture_workspace(workspace_root: &Path, tempdir: &Path) -> Result<()
         tempdir.join("assets/logo.svg"),
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>"#,
     )?;
-    fs::write(tempdir.join("styles/custom.css"), "body { background: #ffffff; }\n")?;
+    fs::write(
+        tempdir.join("styles/custom.css"),
+        "body { background: #ffffff; }\n",
+    )?;
 
     let schemas = [
         (
@@ -224,7 +238,10 @@ fn prepare_fixture_workspace(workspace_root: &Path, tempdir: &Path) -> Result<()
     ];
 
     for (file_name, schema) in schemas {
-        fs::write(tempdir.join("schemas").join(file_name), serde_json::to_string_pretty(&schema)?)?;
+        fs::write(
+            tempdir.join("schemas").join(file_name),
+            serde_json::to_string_pretty(&schema)?,
+        )?;
     }
 
     let config = json!({
@@ -255,7 +272,10 @@ fn prepare_fixture_workspace(workspace_root: &Path, tempdir: &Path) -> Result<()
         }
     });
 
-    fs::write(tempdir.join("cloud.config.json"), serde_json::to_string_pretty(&config)?)?;
+    fs::write(
+        tempdir.join("cloud.config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
 
     let _ = workspace_root;
     Ok(())
@@ -270,7 +290,11 @@ fn setup_token(binary: &Path, tempdir: &Path) -> String {
         .output()
         .expect("pair command should run");
 
-    assert!(output.status.success(), "pair command failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "pair command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let stdout = String::from_utf8(output.stdout).expect("pair output should be utf8");
     stdout

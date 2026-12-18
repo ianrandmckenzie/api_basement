@@ -10,7 +10,10 @@ pub enum ValidationError {
     MissingAsset { path: PathBuf },
 }
 
-pub fn validate_config(config: &AppConfig, config_dir: Option<&Path>) -> Result<(), ValidationError> {
+pub fn validate_config(
+    config: &AppConfig,
+    config_dir: Option<&Path>,
+) -> Result<(), ValidationError> {
     validate_path(&resolve(config_dir, &config.branding.logo_path))?;
     validate_path(&resolve(config_dir, &config.custom_css_path))?;
 

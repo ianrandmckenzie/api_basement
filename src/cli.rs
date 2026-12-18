@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "api_basement", about = "Validate api_basement configuration files")]
+#[command(
+    name = "api_basement",
+    about = "Validate api_basement configuration files"
+)]
 pub struct Command {
     #[command(subcommand)]
     pub action: Actions,

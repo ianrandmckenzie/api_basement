@@ -25,15 +25,14 @@ struct SnapshotManifest {
 
 const REQUIRED_FILES: &[&str] = &["cloud.config.json", "styles/custom.css"];
 const REQUIRED_DIRECTORIES: &[&str] = &["schemas"];
-const OPTIONAL_FILES: &[&str] = &[
-    ".cloud-shell/state.db",
-    ".cloud-shell/desktop.sqlite",
-    ".cloud-shell/auth.secret",
-];
+const OPTIONAL_FILES: &[&str] = &[".cloud-shell/state.db", ".cloud-shell/auth.secret"];
 const OPTIONAL_DIRECTORIES: &[&str] = &[".cloud-shell/storage", ".cloud-shell/schema-history"];
 
 pub fn export_workspace_snapshot(project_root: &Path) -> Result<PathBuf, WorkspaceError> {
-    let snapshot_root = project_root.join(".cloud-shell").join("backups").join(snapshot_stamp()?);
+    let snapshot_root = project_root
+        .join(".cloud-shell")
+        .join("backups")
+        .join(snapshot_stamp()?);
     fs::create_dir_all(&snapshot_root).map_err(|source| WorkspaceError::Io {
         path: snapshot_root.clone(),
         source,
@@ -48,22 +47,21 @@ pub fn export_workspace_snapshot(project_root: &Path) -> Result<PathBuf, Workspa
             copy_file(&source_path, &destination_path)?;
             exported_paths.push((*relative_path).to_string());
         } else if REQUIRED_FILES.contains(relative_path) {
-            return Err(WorkspaceError::InvalidSnapshotPath {
-                path: source_path,
-            });
+            return Err(WorkspaceError::InvalidSnapshotPath { path: source_path });
         }
     }
 
-    for relative_path in REQUIRED_DIRECTORIES.iter().chain(OPTIONAL_DIRECTORIES.iter()) {
+    for relative_path in REQUIRED_DIRECTORIES
+        .iter()
+        .chain(OPTIONAL_DIRECTORIES.iter())
+    {
         let source_path = project_root.join(relative_path);
         if source_path.exists() {
             let destination_path = snapshot_root.join(relative_path);
             copy_tree(&source_path, &destination_path)?;
             exported_paths.push((*relative_path).to_string());
         } else if REQUIRED_DIRECTORIES.contains(relative_path) {
-            return Err(WorkspaceError::InvalidSnapshotPath {
-                path: source_path,
-            });
+            return Err(WorkspaceError::InvalidSnapshotPath { path: source_path });
         }
     }
 
@@ -115,7 +113,10 @@ pub fn restore_workspace_snapshot(
         }
     }
 
-    for relative_path in REQUIRED_DIRECTORIES.iter().chain(OPTIONAL_DIRECTORIES.iter()) {
+    for relative_path in REQUIRED_DIRECTORIES
+        .iter()
+        .chain(OPTIONAL_DIRECTORIES.iter())
+    {
         let source_path = snapshot_path.join(relative_path);
         let destination_path = project_root.join(relative_path);
 
@@ -223,11 +224,18 @@ mod tests {
         fs::create_dir_all(root.join("schemas")).unwrap();
         fs::create_dir_all(root.join(".cloud-shell/storage")).unwrap();
 
-        fs::write(root.join("cloud.config.json"), "{\"branding\":{\"name\":\"api_basement\"}}").unwrap();
+        fs::write(
+            root.join("cloud.config.json"),
+            "{\"branding\":{\"name\":\"api_basement\"}}",
+        )
+        .unwrap();
         fs::write(root.join("styles/custom.css"), "body { color: red; }").unwrap();
-        fs::write(root.join("schemas/users.schema.json"), "{\"title\":\"Users\"}").unwrap();
+        fs::write(
+            root.join("schemas/users.schema.json"),
+            "{\"title\":\"Users\"}",
+        )
+        .unwrap();
         fs::write(root.join(".cloud-shell/state.db"), b"state-v1").unwrap();
-        fs::write(root.join(".cloud-shell/desktop.sqlite"), b"desktop-v1").unwrap();
         fs::write(root.join(".cloud-shell/storage/example.txt"), "original").unwrap();
 
         let snapshot_root = export_workspace_snapshot(root).expect("snapshot should export");
@@ -236,16 +244,29 @@ mod tests {
         fs::write(root.join("styles/custom.css"), "changed").unwrap();
         fs::write(root.join("schemas/users.schema.json"), "changed").unwrap();
         fs::write(root.join(".cloud-shell/state.db"), b"changed").unwrap();
-        fs::write(root.join(".cloud-shell/desktop.sqlite"), b"changed").unwrap();
         fs::write(root.join(".cloud-shell/storage/example.txt"), "changed").unwrap();
 
         restore_workspace_snapshot(root, &snapshot_root).expect("snapshot should restore");
 
-        assert_eq!(fs::read_to_string(root.join("cloud.config.json")).unwrap(), "{\"branding\":{\"name\":\"api_basement\"}}");
-        assert_eq!(fs::read_to_string(root.join("styles/custom.css")).unwrap(), "body { color: red; }");
-        assert_eq!(fs::read_to_string(root.join("schemas/users.schema.json")).unwrap(), "{\"title\":\"Users\"}");
-        assert_eq!(fs::read(root.join(".cloud-shell/state.db")).unwrap(), b"state-v1");
-        assert_eq!(fs::read(root.join(".cloud-shell/desktop.sqlite")).unwrap(), b"desktop-v1");
-        assert_eq!(fs::read_to_string(root.join(".cloud-shell/storage/example.txt")).unwrap(), "original");
+        assert_eq!(
+            fs::read_to_string(root.join("cloud.config.json")).unwrap(),
+            "{\"branding\":{\"name\":\"api_basement\"}}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("styles/custom.css")).unwrap(),
+            "body { color: red; }"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("schemas/users.schema.json")).unwrap(),
+            "{\"title\":\"Users\"}"
+        );
+        assert_eq!(
+            fs::read(root.join(".cloud-shell/state.db")).unwrap(),
+            b"state-v1"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".cloud-shell/storage/example.txt")).unwrap(),
+            "original"
+        );
     }
 }

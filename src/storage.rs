@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonschema::JSONSchema;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::sqlite::SqlitePoolOptions;
-use sqlx::SqlitePool;
+use sqlx::{Column, Row, SqlitePool};
 use thiserror::Error;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -23,6 +23,7 @@ pub struct StorageEngine {
 pub struct CollectionSchema {
     validator: JSONSchema,
     file_upload: bool,
+    property_names: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -85,7 +86,9 @@ impl StorageEngine {
         &self.pool
     }
 
-    pub fn collection_schema_from_value(schema_json: Value) -> Result<CollectionSchema, StorageError> {
+    pub fn collection_schema_from_value(
+        schema_json: Value,
+    ) -> Result<CollectionSchema, StorageError> {
         let file_upload = schema_json
             .get("x-file-upload")
             .and_then(Value::as_bool)
@@ -96,16 +99,379 @@ impl StorageEngine {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-        let validator = JSONSchema::compile(&schema_json).map_err(|source| {
-            StorageError::SchemaCompile {
+        let property_names = schema_json
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|properties| properties.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let validator =
+            JSONSchema::compile(&schema_json).map_err(|source| StorageError::SchemaCompile {
                 message: source.to_string(),
-            }
-        })?;
+            })?;
 
         Ok(CollectionSchema {
             validator,
             file_upload,
+            property_names,
         })
+    }
+
+    pub async fn list_records(&self, collection_id: &str) -> Result<Vec<Value>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, metadata_json
+            FROM records
+            WHERE collection_id = ?1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(collection_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        let mut seen_record_ids = std::collections::BTreeSet::new();
+        for row in rows {
+            let integer_id: i64 =
+                sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
+            let metadata_json: String = sqlx::Row::try_get(&row, "metadata_json")
+                .map_err(|source| StorageError::Sqlx { source })?;
+            let mut metadata: Value =
+                serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+            if let Value::Object(map) = &mut metadata {
+                map.entry("id".to_string())
+                    .or_insert(Value::String(integer_id.to_string()));
+            }
+            if let Value::Object(map) = &metadata {
+                if let Some(id) = map.get("id") {
+                    seen_record_ids.insert(json_value_to_text(id));
+                }
+            }
+            records.push(metadata);
+        }
+
+        let table_rows = sqlx::query(&format!(
+            "SELECT * FROM {} ORDER BY 1 ASC",
+            quoted_identifier(collection_id)
+        ))
+        .fetch_all(&self.pool)
+        .await;
+        if let Ok(table_rows) = table_rows {
+            for row in table_rows {
+                let mut object = Map::new();
+                for (index, column) in row.columns().iter().enumerate() {
+                    object.insert(column.name().to_string(), table_cell_to_json(&row, index));
+                }
+                let object_id = object.get("id").map(json_value_to_text).unwrap_or_default();
+                if !object_id.is_empty() && seen_record_ids.contains(&object_id) {
+                    continue;
+                }
+                records.push(Value::Object(object));
+            }
+        }
+
+        Ok(records)
+    }
+
+    pub async fn get_record(
+        &self,
+        collection_id: &str,
+        id: &str,
+    ) -> Result<Option<Value>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, metadata_json
+            FROM records
+            WHERE collection_id = ?1
+              AND (CAST(id AS TEXT) = ?2 OR json_extract(metadata_json, '$.id') = ?2)
+            LIMIT 1
+            "#,
+        )
+        .bind(collection_id)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+
+        let integer_id: i64 =
+            sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
+        let metadata_json: String = sqlx::Row::try_get(&row, "metadata_json")
+            .map_err(|source| StorageError::Sqlx { source })?;
+        let mut metadata: Value =
+            serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+        if let Value::Object(map) = &mut metadata {
+            map.entry("id".to_string())
+                .or_insert(Value::String(integer_id.to_string()));
+        }
+        Ok(Some(metadata))
+    }
+
+    pub async fn get_record_with_payload(
+        &self,
+        collection_id: &str,
+        id: &str,
+    ) -> Result<Option<(i64, Value, Option<PathBuf>, i64)>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, metadata_json, payload_path, bytes_written
+            FROM records
+            WHERE collection_id = ?1
+              AND (CAST(id AS TEXT) = ?2 OR json_extract(metadata_json, '$.id') = ?2)
+            LIMIT 1
+            "#,
+        )
+        .bind(collection_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let integer_id: i64 =
+            sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
+        let metadata_json: String = sqlx::Row::try_get(&row, "metadata_json")
+            .map_err(|source| StorageError::Sqlx { source })?;
+        let payload_path: Option<String> = sqlx::Row::try_get(&row, "payload_path")
+            .map_err(|source| StorageError::Sqlx { source })?;
+        let bytes_written: i64 = sqlx::Row::try_get(&row, "bytes_written")
+            .map_err(|source| StorageError::Sqlx { source })?;
+        let metadata: Value = serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+
+        Ok(Some((
+            integer_id,
+            metadata,
+            payload_path.map(PathBuf::from),
+            bytes_written,
+        )))
+    }
+
+    pub async fn create_json_record(
+        &self,
+        collection_id: &str,
+        metadata: Value,
+    ) -> Result<Value, StorageError> {
+        let schema =
+            self.schemas
+                .get(collection_id)
+                .ok_or_else(|| StorageError::MissingSchema {
+                    collection_id: collection_id.to_owned(),
+                })?;
+        schema.validate(&metadata)?;
+
+        self.ensure_collection_table(collection_id).await?;
+
+        let result = sqlx::query(
+            r#"
+            INSERT INTO records (collection_id, metadata_json, payload_json, payload_path, bytes_written)
+            VALUES (?1, ?2, ?3, NULL, 0)
+            "#,
+        )
+        .bind(collection_id)
+        .bind(metadata.to_string())
+        .bind(json!({"stored": false, "bytes_written": 0}).to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        let integer_id = result.last_insert_rowid();
+        self.sync_collection_table(collection_id, integer_id, &metadata)
+            .await?;
+
+        let mut created = metadata;
+        if let Value::Object(map) = &mut created {
+            map.entry("id".to_string())
+                .or_insert(Value::String(integer_id.to_string()));
+        }
+        Ok(created)
+    }
+
+    pub async fn update_json_record(
+        &self,
+        collection_id: &str,
+        id: &str,
+        metadata: Value,
+    ) -> Result<Option<Value>, StorageError> {
+        let schema =
+            self.schemas
+                .get(collection_id)
+                .ok_or_else(|| StorageError::MissingSchema {
+                    collection_id: collection_id.to_owned(),
+                })?;
+        schema.validate(&metadata)?;
+
+        let found = self.get_record_with_payload(collection_id, id).await?;
+        let Some((integer_id, old_metadata, _, _)) = found else {
+            return Ok(None);
+        };
+
+        if let Some(old_id) = old_metadata
+            .get("id")
+            .map(json_value_to_text)
+            .filter(|value| !value.is_empty())
+        {
+            let _ = sqlx::query(&format!(
+                "DELETE FROM {} WHERE id = ?1",
+                quoted_identifier(collection_id)
+            ))
+            .bind(old_id)
+            .execute(&self.pool)
+            .await;
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE records
+            SET metadata_json = ?1
+            WHERE id = ?2
+            "#,
+        )
+        .bind(metadata.to_string())
+        .bind(integer_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        self.sync_collection_table(collection_id, integer_id, &metadata)
+            .await?;
+
+        let mut updated = metadata;
+        if let Value::Object(map) = &mut updated {
+            map.entry("id".to_string())
+                .or_insert(Value::String(integer_id.to_string()));
+        }
+        Ok(Some(updated))
+    }
+
+    pub async fn delete_json_record(
+        &self,
+        collection_id: &str,
+        id: &str,
+    ) -> Result<bool, StorageError> {
+        let found = self.get_record_with_payload(collection_id, id).await?;
+        let Some((integer_id, metadata, payload_path, _)) = found else {
+            return Ok(false);
+        };
+
+        sqlx::query("DELETE FROM records WHERE id = ?1")
+            .bind(integer_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {} WHERE id = ?1",
+            quoted_identifier(collection_id)
+        ))
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .ok();
+        if let Some(record_id) = metadata
+            .get("id")
+            .map(json_value_to_text)
+            .filter(|value| !value.is_empty())
+        {
+            let _ = sqlx::query(&format!(
+                "DELETE FROM {} WHERE id = ?1",
+                quoted_identifier(collection_id)
+            ))
+            .bind(record_id)
+            .execute(&self.pool)
+            .await;
+        }
+
+        if let Some(payload_path) = payload_path {
+            let _ = fs::remove_file(payload_path).await;
+        }
+
+        Ok(true)
+    }
+
+    pub async fn replace_payload(
+        &self,
+        collection_id: &str,
+        id: &str,
+        payload: &[u8],
+    ) -> Result<Option<(i64, PathBuf)>, StorageError> {
+        let found = self.get_record_with_payload(collection_id, id).await?;
+        let Some((integer_id, _, old_payload_path, _)) = found else {
+            return Ok(None);
+        };
+
+        let file_path = self.next_payload_path(collection_id);
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|source| StorageError::Io { source })?;
+        }
+
+        fs::write(&file_path, payload)
+            .await
+            .map_err(|source| StorageError::Io { source })?;
+
+        let bytes_written = payload.len() as i64;
+        sqlx::query(
+            r#"
+            UPDATE records
+            SET payload_json = ?1, payload_path = ?2, bytes_written = ?3
+            WHERE id = ?4
+            "#,
+        )
+        .bind(
+            json!({"stored": true, "file_path": file_path, "bytes_written": bytes_written})
+                .to_string(),
+        )
+        .bind(file_path.to_string_lossy().to_string())
+        .bind(bytes_written)
+        .bind(integer_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        if let Some(old_payload_path) = old_payload_path {
+            let _ = fs::remove_file(old_payload_path).await;
+        }
+
+        Ok(Some((bytes_written, file_path)))
+    }
+
+    pub async fn delete_payload(
+        &self,
+        collection_id: &str,
+        id: &str,
+    ) -> Result<bool, StorageError> {
+        let found = self.get_record_with_payload(collection_id, id).await?;
+        let Some((integer_id, _, payload_path, _)) = found else {
+            return Ok(false);
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE records
+            SET payload_json = ?1, payload_path = NULL, bytes_written = 0
+            WHERE id = ?2
+            "#,
+        )
+        .bind(json!({"stored": false, "bytes_written": 0}).to_string())
+        .bind(integer_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        if let Some(payload_path) = payload_path {
+            let _ = fs::remove_file(payload_path).await;
+        }
+
+        Ok(true)
     }
 
     pub async fn store_record<R>(
@@ -117,12 +483,12 @@ impl StorageEngine {
     where
         R: AsyncRead + Unpin + Send,
     {
-        let schema = self
-            .schemas
-            .get(collection_id)
-            .ok_or_else(|| StorageError::MissingSchema {
-                collection_id: collection_id.to_owned(),
-            })?;
+        let schema =
+            self.schemas
+                .get(collection_id)
+                .ok_or_else(|| StorageError::MissingSchema {
+                    collection_id: collection_id.to_owned(),
+                })?;
 
         schema.validate(&metadata)?;
 
@@ -195,8 +561,12 @@ impl StorageEngine {
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
 
+        let integer_id = result.last_insert_rowid();
+        self.sync_collection_table(collection_id, integer_id, &metadata)
+            .await?;
+
         Ok(StoredRecord {
-            id: result.last_insert_rowid(),
+            id: integer_id,
             payload_path,
             bytes_written,
         })
@@ -219,6 +589,110 @@ impl StorageEngine {
         .execute(&self.pool)
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
+
+        let collection_ids = self.schemas.keys().cloned().collect::<Vec<_>>();
+        for collection_id in collection_ids {
+            self.ensure_collection_table(&collection_id).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn ensure_collection_table(&self, collection_id: &str) -> Result<(), StorageError> {
+        let mut column_sql = vec!["\"id\" TEXT PRIMARY KEY".to_string()];
+        if let Some(schema) = self.schemas.get(collection_id) {
+            for column in &schema.property_names {
+                if column == "id" {
+                    continue;
+                }
+                column_sql.push(format!("\"{}\" TEXT", column.replace('"', "\"\"")));
+            }
+        }
+        column_sql.push("\"created_at\" TEXT".to_string());
+
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {} ({})",
+            quoted_identifier(collection_id),
+            column_sql.join(", ")
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        if let Some(schema) = self.schemas.get(collection_id) {
+            for column in &schema.property_names {
+                if column == "id" {
+                    continue;
+                }
+                let alter = format!(
+                    "ALTER TABLE {} ADD COLUMN \"{}\" TEXT",
+                    quoted_identifier(collection_id),
+                    column.replace('"', "\"\"")
+                );
+                let _ = sqlx::query(&alter).execute(&self.pool).await;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn sync_collection_table(
+        &self,
+        collection_id: &str,
+        integer_id: i64,
+        metadata: &Value,
+    ) -> Result<(), StorageError> {
+        self.ensure_collection_table(collection_id).await?;
+        let schema =
+            self.schemas
+                .get(collection_id)
+                .ok_or_else(|| StorageError::MissingSchema {
+                    collection_id: collection_id.to_owned(),
+                })?;
+
+        let record_id = metadata
+            .get("id")
+            .map(json_value_to_text)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| integer_id.to_string());
+
+        let mut columns = vec!["id".to_string()];
+        let mut values = vec![record_id];
+        for column in &schema.property_names {
+            if column == "id" {
+                continue;
+            }
+            columns.push(column.clone());
+            values.push(
+                metadata
+                    .get(column)
+                    .map(json_value_to_text)
+                    .unwrap_or_default(),
+            );
+        }
+
+        let insert_columns = columns
+            .iter()
+            .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=columns.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let insert_query = format!(
+            "INSERT OR REPLACE INTO {} ({insert_columns}) VALUES ({placeholders})",
+            quoted_identifier(collection_id)
+        );
+        let mut query = sqlx::query(&insert_query);
+        for value in values {
+            query = query.bind(value);
+        }
+        query
+            .execute(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
 
         Ok(())
     }
@@ -246,6 +720,33 @@ impl CollectionSchema {
             StorageError::MetadataValidation { message }
         })
     }
+}
+
+fn table_cell_to_json(row: &sqlx::sqlite::SqliteRow, index: usize) -> Value {
+    if let Ok(value) = sqlx::Row::try_get::<Option<String>, _>(row, index) {
+        return value.map(Value::String).unwrap_or(Value::Null);
+    }
+    if let Ok(value) = sqlx::Row::try_get::<Option<i64>, _>(row, index) {
+        return value.map(Value::from).unwrap_or(Value::Null);
+    }
+    if let Ok(value) = sqlx::Row::try_get::<Option<f64>, _>(row, index) {
+        return value.map(Value::from).unwrap_or(Value::Null);
+    }
+    Value::Null
+}
+
+fn json_value_to_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => value.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn quoted_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
 #[cfg(test)]
@@ -323,13 +824,17 @@ mod tests {
             .as_ref()
             .expect("payload path should be present for file uploads");
 
-        assert!(stored_path.exists(), "payload file should be written to disk");
+        assert!(
+            stored_path.exists(),
+            "payload file should be written to disk"
+        );
 
-        let metadata_row: (String,) = sqlx::query_as("SELECT metadata_json FROM records WHERE id = ?1")
-            .bind(record.id)
-            .fetch_one(&engine.pool)
-            .await
-            .expect("record should exist in sqlite");
+        let metadata_row: (String,) =
+            sqlx::query_as("SELECT metadata_json FROM records WHERE id = ?1")
+                .bind(record.id)
+                .fetch_one(&engine.pool)
+                .await
+                .expect("record should exist in sqlite");
 
         assert!(metadata_row.0.contains("Test Object"));
 

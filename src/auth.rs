@@ -62,7 +62,10 @@ impl AuthManager {
             }
         };
 
-        Ok(Self { secret, secret_path })
+        Ok(Self {
+            secret,
+            secret_path,
+        })
     }
 
     pub fn sign_setup_token(&self, config: &AppConfig) -> String {
@@ -137,7 +140,10 @@ impl AuthManager {
     }
 }
 
-pub fn setup_token_for_config(config: &AppConfig, config_dir: Option<&Path>) -> Result<String, AuthError> {
+pub fn setup_token_for_config(
+    config: &AppConfig,
+    config_dir: Option<&Path>,
+) -> Result<String, AuthError> {
     let manager = AuthManager::load_or_create(config_dir)?;
     Ok(manager.sign_setup_token(config))
 }
@@ -169,6 +175,7 @@ mod tests {
                 path: "/api/v1/items".to_string(),
                 sql_query: "SELECT 1;".to_string(),
             }],
+            cors_origins: vec![],
             tunnel: TunnelSettings::default(),
         };
 

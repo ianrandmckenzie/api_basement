@@ -28,15 +28,16 @@ const TRAY_ICON_RGBA: [u8; 16] = [
 
 fn main() {
     let daemon_bind = reserve_local_port();
-    let app_config_path = PathBuf::from("../cloud.config.json");
-    let config = AppConfig::load(&app_config_path).expect("cloud.config.json should load for the desktop shell");
+    let app_config_path = desktop_config_path();
+    let config = AppConfig::load(&app_config_path)
+        .unwrap_or_else(|error| panic!("cloud.config.json should be usable for the desktop shell: {error}"));
     let config_dir = app_config_path
         .parent()
         .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
         .unwrap_or_else(|| Path::new(".").to_path_buf());
     let custom_css_path = config_dir.join(&config.custom_css_path);
     let custom_css = std::fs::read_to_string(&custom_css_path)
-        .expect("custom.css should be readable for the desktop shell");
+        .unwrap_or_else(|_| ":root { --accent: #0ea5e9; }\n".to_string());
 
     let dashboard_state = DashboardState::new(
         config.branding.name.clone(),
@@ -193,6 +194,21 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running api_basement Desktop");
+}
+
+fn desktop_config_path() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let project_root = manifest_dir.parent().unwrap_or_else(|| Path::new("."));
+    let candidates = [
+        project_root.join("cloud.config.json"),
+        PathBuf::from("../cloud.config.json"),
+        PathBuf::from("./cloud.config.json"),
+    ];
+
+    candidates
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(|| project_root.join("cloud.config.json"))
 }
 
 fn reserve_local_port() -> SocketAddr {
