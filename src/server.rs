@@ -28,6 +28,7 @@ use crate::tunnel::{TunnelBackendSelection, TunnelConfig};
 struct ServerState {
     storage: StorageEngine,
     allowed_collections: Arc<BTreeSet<String>>,
+    compatibility_routes: Arc<HashMap<String, String>>,
     auth: AuthManager,
 }
 
@@ -124,10 +125,16 @@ pub fn build_router(
         .iter()
         .filter_map(|path| collection_name_from_schema_path(path))
         .collect::<BTreeSet<_>>();
+    let compatibility_routes = config
+        .compatibility_routes
+        .iter()
+        .map(|route| (route.alias.clone(), route.collection.clone()))
+        .collect::<HashMap<_, _>>();
 
     let state = ServerState {
         storage,
         allowed_collections: Arc::new(allowed_collections),
+        compatibility_routes: Arc::new(compatibility_routes),
         auth,
     };
 
@@ -157,58 +164,20 @@ pub fn build_router(
                 .delete(collection_file_handler),
         )
         .route(
-            "/api/tracks",
-            get(tracks_alias_handler).post(tracks_alias_create_handler),
+            "/api/{alias}",
+            get(generic_alias_list_handler).post(generic_alias_create_handler),
         )
         .route(
-            "/api/playlists",
-            get(playlists_alias_handler).post(playlists_alias_create_handler),
+            "/api/{alias}/{id}",
+            get(generic_alias_item_handler)
+                .put(generic_alias_item_handler)
+                .delete(generic_alias_item_handler),
         )
         .route(
-            "/api/media",
-            get(media_alias_handler).post(media_alias_create_handler),
-        )
-        .route(
-            "/api/tracks/{id}",
-            get(tracks_alias_item_handler)
-                .put(tracks_alias_item_handler)
-                .delete(tracks_alias_item_handler),
-        )
-        .route(
-            "/api/playlists/{id}",
-            get(playlists_alias_item_handler)
-                .put(playlists_alias_item_handler)
-                .delete(playlists_alias_item_handler),
-        )
-        .route(
-            "/api/media/{id}",
-            get(media_alias_item_handler)
-                .put(media_alias_item_handler)
-                .delete(media_alias_item_handler),
-        )
-        .route(
-            "/api/tracks/{id}/file",
-            get(tracks_alias_file_handler)
-                .put(tracks_alias_file_handler)
-                .delete(tracks_alias_file_handler),
-        )
-        .route(
-            "/api/media/{id}/file",
-            get(media_alias_file_handler)
-                .put(media_alias_file_handler)
-                .delete(media_alias_file_handler),
-        )
-        .route(
-            "/api/media/{id}/artwork",
-            get(media_alias_file_handler)
-                .put(media_alias_file_handler)
-                .delete(media_alias_file_handler),
-        )
-        .route(
-            "/api/tracks/{id}/artwork",
-            get(tracks_alias_file_handler)
-                .put(tracks_alias_file_handler)
-                .delete(tracks_alias_file_handler),
+            "/api/{alias}/{id}/{blob}",
+            get(generic_alias_blob_handler)
+                .put(generic_alias_blob_handler)
+                .delete(generic_alias_blob_handler),
         )
         .route("/sdk/client.js", get(client_sdk_handler))
         .with_state(state.clone());
@@ -785,104 +754,84 @@ async fn collection_file_handler(
     }
 }
 
-async fn tracks_alias_handler(State(state): State<ServerState>) -> impl IntoResponse {
-    compatibility_list_handler(state, "tracks").await
+fn resolve_compatibility_collection(state: &ServerState, alias: &str) -> Option<String> {
+    let collection = state.compatibility_routes.get(alias)?.clone();
+    state
+        .allowed_collections
+        .contains(&collection)
+        .then_some(collection)
 }
 
-async fn tracks_alias_create_handler(
+async fn generic_alias_list_handler(
     State(state): State<ServerState>,
-    request: Request,
-) -> impl IntoResponse {
-    compatibility_create_handler(state, "tracks", request).await
-}
-
-async fn playlists_alias_handler(State(state): State<ServerState>) -> impl IntoResponse {
-    compatibility_list_handler(state, "playlists").await
-}
-
-async fn playlists_alias_create_handler(
-    State(state): State<ServerState>,
-    request: Request,
-) -> impl IntoResponse {
-    compatibility_create_handler(state, "playlists", request).await
-}
-
-async fn media_alias_handler(State(state): State<ServerState>) -> impl IntoResponse {
-    compatibility_list_handler(state, "media").await
-}
-
-async fn media_alias_create_handler(
-    State(state): State<ServerState>,
-    request: Request,
-) -> impl IntoResponse {
-    compatibility_create_handler(state, "media", request).await
-}
-
-async fn tracks_alias_item_handler(
-    State(state): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    request: Request,
-) -> impl IntoResponse {
-    collection_item_handler(State(state), AxumPath(("tracks".to_string(), id)), request).await
-}
-
-async fn playlists_alias_item_handler(
-    State(state): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    request: Request,
-) -> impl IntoResponse {
-    collection_item_handler(
-        State(state),
-        AxumPath(("playlists".to_string(), id)),
-        request,
-    )
-    .await
-}
-
-async fn media_alias_item_handler(
-    State(state): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    request: Request,
-) -> impl IntoResponse {
-    collection_item_handler(State(state), AxumPath(("media".to_string(), id)), request).await
-}
-
-async fn tracks_alias_file_handler(
-    State(state): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    request: Request,
-) -> impl IntoResponse {
-    collection_file_handler(State(state), AxumPath(("tracks".to_string(), id)), request).await
-}
-
-async fn media_alias_file_handler(
-    State(state): State<ServerState>,
-    AxumPath(id): AxumPath<String>,
-    request: Request,
-) -> impl IntoResponse {
-    collection_file_handler(State(state), AxumPath(("media".to_string(), id)), request).await
-}
-
-async fn compatibility_list_handler(
-    state: ServerState,
-    collection: &str,
+    AxumPath(alias): AxumPath<String>,
 ) -> axum::response::Response {
-    match state.storage.list_records(collection).await {
-        Ok(records) => (StatusCode::OK, Json(records)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
+    let Some(collection) = resolve_compatibility_collection(&state, &alias) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown compatibility route"})),
         )
-            .into_response(),
-    }
+            .into_response();
+    };
+    collection_list_handler(State(state), AxumPath(collection))
+        .await
+        .into_response()
 }
 
-async fn compatibility_create_handler(
-    state: ServerState,
-    collection: &str,
+async fn generic_alias_create_handler(
+    State(state): State<ServerState>,
+    AxumPath(alias): AxumPath<String>,
     request: Request,
 ) -> axum::response::Response {
-    collection_create_handler(State(state), AxumPath(collection.to_string()), request)
+    let Some(collection) = resolve_compatibility_collection(&state, &alias) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown compatibility route"})),
+        )
+            .into_response();
+    };
+    collection_create_handler(State(state), AxumPath(collection), request)
+        .await
+        .into_response()
+}
+
+async fn generic_alias_item_handler(
+    State(state): State<ServerState>,
+    AxumPath((alias, id)): AxumPath<(String, String)>,
+    request: Request,
+) -> axum::response::Response {
+    let Some(collection) = resolve_compatibility_collection(&state, &alias) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown compatibility route"})),
+        )
+            .into_response();
+    };
+    collection_item_handler(State(state), AxumPath((collection, id)), request)
+        .await
+        .into_response()
+}
+
+async fn generic_alias_blob_handler(
+    State(state): State<ServerState>,
+    AxumPath((alias, id, blob)): AxumPath<(String, String, String)>,
+    request: Request,
+) -> axum::response::Response {
+    let Some(collection) = resolve_compatibility_collection(&state, &alias) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown compatibility route"})),
+        )
+            .into_response();
+    };
+    if blob != "file" && blob != "artwork" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown blob route"})),
+        )
+            .into_response();
+    }
+    collection_file_handler(State(state), AxumPath((collection, id)), request)
         .await
         .into_response()
 }
@@ -1224,6 +1173,8 @@ mod tests {
             custom_endpoints: vec![],
             cors_origins: vec!["http://localhost:5173".to_string()],
             tunnel: Default::default(),
+            app_packs: vec![],
+            compatibility_routes: vec![],
         };
 
         let mut schemas = HashMap::new();
@@ -1554,6 +1505,8 @@ mod tests {
             }],
             cors_origins: vec![],
             tunnel: Default::default(),
+            app_packs: vec![],
+            compatibility_routes: vec![],
         };
 
         let storage = test_storage_engine().await;
@@ -1628,6 +1581,8 @@ mod tests {
             custom_endpoints,
             cors_origins,
             tunnel: Default::default(),
+            app_packs: vec![],
+            compatibility_routes: vec![],
         }
     }
 
@@ -1760,6 +1715,20 @@ mod tests {
             .await
             .expect("request should succeed");
         assert_eq!(unknown_collection.status(), StatusCode::NOT_FOUND);
+
+        let uninstalled_pack_alias = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/tasks")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(uninstalled_pack_alias.status(), StatusCode::NOT_FOUND);
 
         let invalid_json = router
             .clone()
@@ -1939,11 +1908,44 @@ mod tests {
             "schemas/tracks.schema.json".into(),
             "schemas/playlists.schema.json".into(),
             "schemas/media.schema.json".into(),
+            "schemas/notes.schema.json".into(),
+            "schemas/documents.schema.json".into(),
+            "schemas/tasks.schema.json".into(),
+            "schemas/reports.schema.json".into(),
         ];
+        config.compatibility_routes = [
+            "tracks",
+            "playlists",
+            "media",
+            "notes",
+            "documents",
+            "tasks",
+            "reports",
+        ]
+        .into_iter()
+        .map(|collection| crate::config::CompatibilityRoute {
+            alias: collection.to_string(),
+            collection: collection.to_string(),
+        })
+        .collect();
+        config
+            .compatibility_routes
+            .push(crate::config::CompatibilityRoute {
+                alias: "song-library".to_string(),
+                collection: "tracks".to_string(),
+            });
 
         let storage_tempdir = tempdir().expect("storage tempdir should create");
         let mut schemas = HashMap::new();
-        for collection in ["tracks", "playlists", "media"] {
+        for collection in [
+            "tracks",
+            "playlists",
+            "media",
+            "notes",
+            "documents",
+            "tasks",
+            "reports",
+        ] {
             schemas.insert(
                 collection.to_string(),
                 StorageEngine::collection_schema_from_value(json!({
@@ -2047,7 +2049,16 @@ mod tests {
             .expect("request should succeed");
         assert_eq!(invalid_metadata.status(), StatusCode::BAD_REQUEST);
 
-        for uri in ["/api/tracks", "/api/playlists", "/api/media"] {
+        for uri in [
+            "/api/tracks",
+            "/api/playlists",
+            "/api/media",
+            "/api/notes",
+            "/api/documents",
+            "/api/tasks",
+            "/api/reports",
+            "/api/song-library",
+        ] {
             let response = router
                 .clone()
                 .oneshot(

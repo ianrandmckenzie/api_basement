@@ -1,0 +1,57 @@
+{
+  "id": "music",
+  "name": "Local Listener Music",
+  "description": "Tracks, playlists, audio, and artwork",
+  "collections": [
+    {
+      "name": "tracks",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Tracks",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "artist": { "type": "string" },
+          "artist_id": { "type": "string" },
+          "album": { "type": "string" },
+          "album_id": { "type": "string" },
+          "duration_seconds": { "type": "integer", "minimum": 0 },
+          "mime_type": { "type": "string" }
+        },
+        "required": ["name"],
+        "additionalProperties": true,
+        "x-file-upload": true,
+        "x-cascade-remove-from": [
+          "playlists.trackIds",
+          "playlists.featuredTrackId"
+        ]
+      }
+    },
+    {
+      "name": "playlists",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Playlists",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "trackIds": { "type": "array" },
+          "mediaIds": { "type": "array" },
+          "featuredTrackId": { "type": ["string", "null"] },
+          "featuredMediaId": { "type": ["string", "null"] }
+        },
+        "required": ["name"],
+        "additionalProperties": true,
+        "x-file-upload": false
+      }
+    }
+  ],
+  "compatibility_routes": [
+    { "alias": "tracks", "collection": "tracks" },
+    { "alias": "playlists", "collection": "playlists" }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "id": "tasks",
+  "name": "RND Caretaker Tasks & Reports",
+  "description": "Tasks and reports for local workflows",
+  "collections": [
+    {
+      "name": "tasks",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Tasks",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "done": { "type": "boolean" },
+          "due_date": { "type": "string", "format": "date" },
+          "notes": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": true,
+        "x-file-upload": false
+      }
+    },
+    {
+      "name": "reports",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Reports",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "content": { "type": "string" },
+          "generated_at": { "type": "string", "format": "date-time" },
+          "status": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": true,
+        "x-file-upload": false
+      }
+    }
+  ],
+  "compatibility_routes": [
+    { "alias": "tasks", "collection": "tasks" },
+    { "alias": "reports", "collection": "reports" }
+  ]
+}

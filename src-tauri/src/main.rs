@@ -193,6 +193,8 @@ fn main() {
             commands::settings_read_file,
             commands::settings_write_file,
             commands::settings_create_schema,
+            commands::settings_install_app_pack,
+            commands::settings_list_app_packs,
             commands::settings_delete_schema,
             commands::settings_restore_schema_version,
             commands::settings_export_workspace_snapshot,

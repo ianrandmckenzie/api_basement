@@ -1,0 +1,49 @@
+{
+  "id": "notes",
+  "name": "Nostalgia Notes & Drive",
+  "description": "Notes and documents with raw file storage",
+  "collections": [
+    {
+      "name": "notes",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Notes",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "content": { "type": "string" },
+          "tags": { "type": "array" },
+          "created_at": { "type": "string" },
+          "updated_at": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": true,
+        "x-file-upload": true
+      }
+    },
+    {
+      "name": "documents",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Documents",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "name": { "type": "string" },
+          "mime_type": { "type": "string" },
+          "file_size": { "type": "integer", "minimum": 0 },
+          "created_at": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": true,
+        "x-file-upload": true
+      }
+    }
+  ],
+  "compatibility_routes": [
+    { "alias": "notes", "collection": "notes" },
+    { "alias": "documents", "collection": "documents" }
+  ]
+}

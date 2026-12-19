@@ -28,6 +28,8 @@
       "sql_query": "SELECT id, name, created_at FROM tracks ORDER BY created_at DESC LIMIT 10;"
     }
   ],
+  "app_packs": [],
+  "compatibility_routes": [],
   "tunnel": {
     "domain": "your-domain.com",
     "subdomain": "cloud-shell"

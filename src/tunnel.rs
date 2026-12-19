@@ -541,6 +541,8 @@ mod tests {
                 sql_query: "SELECT 1;".to_string(),
             }],
             cors_origins: vec![],
+            app_packs: vec![],
+            compatibility_routes: vec![],
             tunnel: TunnelSettings {
                 domain: Some("example.com".to_string()),
                 subdomain: Some("demo".to_string()),

@@ -15,6 +15,10 @@ pub struct AppConfig {
     pub tunnel: TunnelSettings,
     #[serde(default)]
     pub cors_origins: Vec<String>,
+    #[serde(default)]
+    pub app_packs: Vec<String>,
+    #[serde(default)]
+    pub compatibility_routes: Vec<CompatibilityRoute>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +33,12 @@ pub struct CustomEndpoint {
     pub method: String,
     pub path: String,
     pub sql_query: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompatibilityRoute {
+    pub alias: String,
+    pub collection: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -129,6 +139,8 @@ fn create_default_workspace(config_path: &Path) -> Result<(), std::io::Error> {
         "custom_css_path": "styles/custom.css",
         "schema_paths": ["schemas/object.schema.json"],
         "custom_endpoints": [],
+        "app_packs": [],
+        "compatibility_routes": [],
         "cors_origins": [
             "http://localhost:3000",
             "http://127.0.0.1:3000",

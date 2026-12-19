@@ -1,0 +1,54 @@
+{
+  "id": "media",
+  "name": "Local Looker Media",
+  "description": "Media, playlists, files, and artwork",
+  "collections": [
+    {
+      "name": "media",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Media",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "mime_type": { "type": "string" },
+          "file_size": { "type": "integer", "minimum": 0 },
+          "created_at": { "type": "string" }
+        },
+        "required": ["name"],
+        "additionalProperties": true,
+        "x-file-upload": true,
+        "x-cascade-remove-from": [
+          "playlists.mediaIds",
+          "playlists.featuredMediaId"
+        ]
+      }
+    },
+    {
+      "name": "playlists",
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Playlists",
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "title": { "type": "string" },
+          "trackIds": { "type": "array" },
+          "mediaIds": { "type": "array" },
+          "featuredTrackId": { "type": ["string", "null"] },
+          "featuredMediaId": { "type": ["string", "null"] }
+        },
+        "required": ["name"],
+        "additionalProperties": true,
+        "x-file-upload": false
+      }
+    }
+  ],
+  "compatibility_routes": [
+    { "alias": "media", "collection": "media" },
+    { "alias": "playlists", "collection": "playlists" }
+  ]
+}

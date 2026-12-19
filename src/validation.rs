@@ -63,6 +63,8 @@ mod tests {
             }],
             cors_origins: vec![],
             tunnel: TunnelSettings::default(),
+            app_packs: vec![],
+            compatibility_routes: vec![],
         }
     }
 

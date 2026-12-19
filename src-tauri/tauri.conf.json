@@ -9,6 +9,9 @@
   "bundle": {
     "icon": [
       "icons/icon.svg"
+    ],
+    "resources": [
+      "../app_packs/*"
     ]
   },
   "app": {

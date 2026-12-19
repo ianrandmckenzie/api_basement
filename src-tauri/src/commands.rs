@@ -6,6 +6,7 @@ use tauri::State;
 use crate::explorer::{ExplorerCatalogSnapshot, ExplorerState};
 use crate::state::{DashboardSnapshot, DashboardState, SettingsSnapshot, SettingsState};
 use api_basement::workspace;
+use api_basement::app_packs;
 use api_basement::auth::AuthManager;
 use api_basement::config::AppConfig;
 use serde::Serialize;
@@ -126,6 +127,183 @@ pub async fn settings_create_schema(
     })?;
 
     Ok(relative_path)
+}
+
+#[tauri::command]
+pub async fn settings_install_app_pack(
+    state: State<'_, SettingsState>,
+    pack_id: String,
+) -> Result<Vec<String>, String> {
+    let created = install_app_pack(state.project_root(), &pack_id)?;
+    let mut schema_paths = state.snapshot().schema_paths;
+    for relative_path in &created {
+        if !schema_paths.iter().any(|path| path == relative_path) {
+            schema_paths.push(relative_path.clone());
+        }
+    }
+    state.update_schema_paths(schema_paths);
+    Ok(created)
+}
+
+#[tauri::command]
+pub async fn settings_list_app_packs(
+    state: State<'_, SettingsState>,
+) -> Result<Vec<api_basement::app_packs::AppPack>, String> {
+    let folder = app_packs::app_packs_dir(state.project_root());
+    app_packs::list_app_packs(&folder).map_err(|error| error.to_string())
+}
+
+fn install_app_pack(root: &Path, pack_id: &str) -> Result<Vec<String>, String> {
+    let pack = app_packs::app_pack(&app_packs::app_packs_dir(root), pack_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("unknown app pack '{pack_id}'"))?;
+    let schemas_dir = root.join("schemas");
+    std::fs::create_dir_all(&schemas_dir).map_err(|error| error.to_string())?;
+
+    let config_path = root.join("cloud.config.json");
+    let mut config_value = if config_path.exists() {
+        let contents = std::fs::read_to_string(&config_path).map_err(|error| error.to_string())?;
+        serde_json::from_str::<serde_json::Value>(&contents)
+            .map_err(|error| error.to_string())?
+    } else {
+        serde_json::json!({
+            "branding": {
+                "name": "api_basement",
+                "primary_color": "#0ea5e9",
+                "logo_path": "assets/logo.svg"
+            },
+            "custom_css_path": "styles/custom.css",
+            "schema_paths": [],
+            "custom_endpoints": [],
+            "app_packs": [],
+            "compatibility_routes": [],
+            "cors_origins": [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "tauri://localhost",
+                "http://tauri.localhost"
+            ],
+            "tunnel": {"mode": "lan"}
+        })
+    };
+
+    let mut created_paths = Vec::new();
+    let mut schema_paths = config_value
+        .get("schema_paths")
+        .and_then(serde_json::Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    for collection in pack.collections {
+        let relative_path = format!("schemas/{}.schema.json", collection.name);
+        let absolute_path = root.join(&relative_path);
+        if !absolute_path.exists() {
+            std::fs::write(
+                &absolute_path,
+                serde_json::to_string_pretty(&collection.schema)
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            created_paths.push(relative_path.clone());
+        }
+        if !schema_paths.iter().any(|path| path == &relative_path) {
+            schema_paths.push(relative_path);
+        }
+    }
+
+    if let serde_json::Value::Object(map) = &mut config_value {
+        map.insert(
+            "schema_paths".to_string(),
+            serde_json::Value::Array(
+                schema_paths
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+
+        let mut app_packs = map
+            .get("app_packs")
+            .and_then(serde_json::Value::as_array)
+            .map(|packs| {
+                packs
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !app_packs.iter().any(|installed| installed == pack_id) {
+            app_packs.push(pack_id.to_string());
+        }
+        map.insert(
+            "app_packs".to_string(),
+            serde_json::Value::Array(
+                app_packs
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+
+        let mut compatibility_routes = map
+            .get("compatibility_routes")
+            .and_then(serde_json::Value::as_array)
+            .map(|routes| {
+                routes
+                    .iter()
+                    .filter_map(|route| {
+                        route
+                            .as_object()
+                            .and_then(|object| {
+                                Some((
+                                    object.get("alias")?.as_str()?.to_string(),
+                                    object.get("collection")?.as_str()?.to_string(),
+                                ))
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for route in pack.compatibility_routes {
+            if !compatibility_routes
+                .iter()
+                .any(|(existing_alias, existing_collection)| {
+                    existing_alias == &route.alias && existing_collection == &route.collection
+                })
+            {
+                compatibility_routes.push((route.alias.clone(), route.collection.clone()));
+            }
+        }
+        map.insert(
+            "compatibility_routes".to_string(),
+            serde_json::Value::Array(
+                compatibility_routes
+                    .iter()
+                    .map(|(alias, collection)| {
+                        serde_json::json!({"alias": alias, "collection": collection})
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&config_value).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+
+    Ok(created_paths)
 }
 
 #[tauri::command]
@@ -380,4 +558,132 @@ fn schema_title_from_name(schema_name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root() -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("api-basement-app-pack-{unique}"))
+    }
+
+    fn prepare_test_app_pack(root: &Path) {
+        let folder = root.join("app_packs");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("fixture.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": "fixture",
+                "name": "Fixture Pack",
+                "description": "Test fixture",
+                "collections": [
+                    {
+                        "name": "tracks",
+                        "schema": {
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
+                            "title": "Tracks",
+                            "type": "object",
+                            "properties": {"name":{"type":"string"}},
+                            "required":["name"],
+                            "additionalProperties":true,
+                            "x-file-upload":true
+                        }
+                    },
+                    {
+                        "name": "playlists",
+                        "schema": {
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
+                            "title": "Playlists",
+                            "type": "object",
+                            "properties": {"name":{"type":"string"}},
+                            "required":["name"],
+                            "additionalProperties":true,
+                            "x-file-upload":false
+                        }
+                    }
+                ],
+                "compatibility_routes": [
+                    {"alias":"tracks","collection":"tracks"},
+                    {"alias":"playlists","collection":"playlists"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn app_pack_installer_creates_schemas_and_config_paths() {
+        let root = test_root();
+        prepare_test_app_pack(&root);
+        let created = install_app_pack(&root, "fixture").expect("fixture pack should install");
+
+        assert_eq!(
+            created,
+            vec![
+                "schemas/tracks.schema.json".to_string(),
+                "schemas/playlists.schema.json".to_string()
+            ]
+        );
+        assert!(root.join("schemas/tracks.schema.json").exists());
+        assert!(root.join("schemas/playlists.schema.json").exists());
+
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("cloud.config.json")).unwrap(),
+        )
+        .unwrap();
+        let paths = config["schema_paths"].as_array().unwrap();
+        assert!(paths
+            .iter()
+            .any(|path| path.as_str() == Some("schemas/tracks.schema.json")));
+        assert!(paths
+            .iter()
+            .any(|path| path.as_str() == Some("schemas/playlists.schema.json")));
+        assert!(config["app_packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pack| pack.as_str() == Some("fixture")));
+        assert!(config["compatibility_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|route| route["alias"].as_str() == Some("tracks")
+                && route["collection"].as_str() == Some("tracks")));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn app_pack_installer_preserves_existing_schema() {
+        let root = test_root();
+        prepare_test_app_pack(&root);
+        std::fs::create_dir_all(root.join("schemas")).unwrap();
+        let existing = root.join("schemas/tracks.schema.json");
+        std::fs::write(&existing, r#"{"title":"Custom Tracks"}"#).unwrap();
+
+        let created = install_app_pack(&root, "fixture").expect("fixture pack should install");
+        assert!(!created
+            .iter()
+            .any(|path| path == "schemas/tracks.schema.json"));
+        assert_eq!(
+            std::fs::read_to_string(existing).unwrap(),
+            r#"{"title":"Custom Tracks"}"#
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn app_pack_installer_rejects_unknown_pack() {
+        let root = test_root();
+        let error = install_app_pack(&root, "unknown").expect_err("unknown pack should fail");
+        assert!(error.contains("unknown app pack"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

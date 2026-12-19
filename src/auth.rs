@@ -209,6 +209,8 @@ mod tests {
             }],
             cors_origins: vec![],
             tunnel: TunnelSettings::default(),
+            app_packs: vec![],
+            compatibility_routes: vec![],
         };
 
         let mut manager = AuthManager::load_or_create(Some(tempdir.path()))
