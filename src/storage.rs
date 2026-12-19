@@ -414,12 +414,13 @@ impl StorageEngine {
                 .map_err(|source| StorageError::Io { source })?;
         }
 
-        fs::write(&file_path, payload)
-            .await
-            .map_err(|source| StorageError::Io { source })?;
+        if let Err(source) = fs::write(&file_path, payload).await {
+            let _ = fs::remove_file(&file_path).await;
+            return Err(StorageError::Io { source });
+        }
 
         let bytes_written = payload.len() as i64;
-        sqlx::query(
+        let update_result = sqlx::query(
             r#"
             UPDATE records
             SET payload_json = ?1, payload_path = ?2, bytes_written = ?3
@@ -434,8 +435,11 @@ impl StorageEngine {
         .bind(bytes_written)
         .bind(integer_id)
         .execute(&self.pool)
-        .await
-        .map_err(|source| StorageError::Sqlx { source })?;
+        .await;
+        if let Err(source) = update_result {
+            let _ = fs::remove_file(&file_path).await;
+            return Err(StorageError::Sqlx { source });
+        }
 
         if let Some(old_payload_path) = old_payload_path {
             let _ = fs::remove_file(old_payload_path).await;
@@ -513,24 +517,32 @@ impl StorageEngine {
 
             let mut buffer = vec![0_u8; STREAM_CHUNK_SIZE];
             loop {
-                let bytes_read = payload_stream
-                    .read(&mut buffer)
-                    .await
-                    .map_err(|source| StorageError::Io { source })?;
+                let bytes_read = match payload_stream.read(&mut buffer).await {
+                    Ok(bytes_read) => bytes_read,
+                    Err(source) => {
+                        drop(file);
+                        let _ = fs::remove_file(&file_path).await;
+                        return Err(StorageError::Io { source });
+                    }
+                };
 
                 if bytes_read == 0 {
                     break;
                 }
 
-                file.write_all(&buffer[..bytes_read])
-                    .await
-                    .map_err(|source| StorageError::Io { source })?;
+                if let Err(source) = file.write_all(&buffer[..bytes_read]).await {
+                    drop(file);
+                    let _ = fs::remove_file(&file_path).await;
+                    return Err(StorageError::Io { source });
+                }
                 bytes_written += bytes_read as u64;
             }
 
-            file.flush()
-                .await
-                .map_err(|source| StorageError::Io { source })?;
+            if let Err(source) = file.flush().await {
+                drop(file);
+                let _ = fs::remove_file(&file_path).await;
+                return Err(StorageError::Io { source });
+            }
 
             payload_path = Some(file_path.clone());
 
@@ -546,7 +558,7 @@ impl StorageEngine {
             })
         };
 
-        let result = sqlx::query(
+        let insert_result = sqlx::query(
             r#"
             INSERT INTO records (collection_id, metadata_json, payload_json, payload_path, bytes_written)
             VALUES (?1, ?2, ?3, ?4, ?5)
@@ -558,12 +570,31 @@ impl StorageEngine {
         .bind(payload_path.as_ref().map(|path| path.to_string_lossy().to_string()))
         .bind(bytes_written as i64)
         .execute(&self.pool)
-        .await
-        .map_err(|source| StorageError::Sqlx { source })?;
+        .await;
+        let result = match insert_result {
+            Ok(result) => result,
+            Err(source) => {
+                if let Some(payload_path) = &payload_path {
+                    let _ = fs::remove_file(payload_path).await;
+                }
+                return Err(StorageError::Sqlx { source });
+            }
+        };
 
         let integer_id = result.last_insert_rowid();
-        self.sync_collection_table(collection_id, integer_id, &metadata)
-            .await?;
+        if let Err(error) = self
+            .sync_collection_table(collection_id, integer_id, &metadata)
+            .await
+        {
+            let _ = sqlx::query("DELETE FROM records WHERE id = ?1")
+                .bind(integer_id)
+                .execute(&self.pool)
+                .await;
+            if let Some(payload_path) = &payload_path {
+                let _ = fs::remove_file(payload_path).await;
+            }
+            return Err(error);
+        }
 
         Ok(StoredRecord {
             id: integer_id,
@@ -752,6 +783,7 @@ fn quoted_identifier(identifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use tempfile::tempdir;
     use tokio::io::{repeat, AsyncRead, ReadBuf};
 
@@ -781,6 +813,21 @@ mod tests {
             );
 
             std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    struct FailingReader;
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Other,
+                "scripted stream failure",
+            )))
         }
     }
 
@@ -882,5 +929,290 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    fn engine_schema(file_upload: bool) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "count": { "type": "integer" },
+                "active": { "type": "boolean" },
+                "note": { "type": ["string", "null"] },
+                "nested": { "type": "object" }
+            },
+            "required": ["name"],
+            "additionalProperties": true,
+            "x-file-upload": file_upload
+        })
+    }
+
+    async fn test_engine(file_upload: bool) -> (tempfile::TempDir, StorageEngine) {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(engine_schema(file_upload))
+                .expect("schema should compile"),
+        );
+        let engine = StorageEngine::in_memory(schemas, tempdir.path())
+            .await
+            .expect("storage engine should initialize");
+        (tempdir, engine)
+    }
+
+    #[test]
+    fn schema_compilation_and_property_extraction_cover_success_and_failure() {
+        let schema = engine_schema(false);
+        let compiled = StorageEngine::collection_schema_from_value(schema)
+            .expect("valid schema should compile");
+        assert!(!compiled.file_upload);
+        assert!(compiled.property_names.contains(&"name".to_string()));
+
+        let invalid = StorageEngine::collection_schema_from_value(json!({
+            "type": 123
+        }));
+        assert!(matches!(invalid, Err(StorageError::SchemaCompile { .. })));
+
+        let cloud_shell_schema = StorageEngine::collection_schema_from_value(json!({
+            "type": "object",
+            "cloudShell": {"fileUpload": true},
+            "properties": {}
+        }))
+        .expect("alternate file-upload schema should compile");
+        assert!(cloud_shell_schema.file_upload);
+    }
+
+    #[tokio::test]
+    async fn create_update_delete_synchronizes_numeric_metadata_ids() {
+        let (_tempdir, engine) = test_engine(false).await;
+
+        let created = engine
+            .create_json_record(
+                "objects",
+                json!({
+                    "id": "item-a",
+                    "name": "Alpha",
+                    "count": 7,
+                    "active": true,
+                    "note": null,
+                    "nested": {"key": "value"}
+                }),
+            )
+            .await
+            .expect("record should create");
+        assert_eq!(created["id"], "item-a");
+
+        let numeric = created["id"].as_str().map(str::to_string).unwrap();
+        assert_eq!(numeric, "item-a");
+        assert_eq!(
+            engine
+                .get_record("objects", "item-a")
+                .await
+                .expect("lookup should work")
+                .expect("metadata id should resolve")["name"],
+            "Alpha"
+        );
+
+        let updated = engine
+            .update_json_record(
+                "objects",
+                "item-a",
+                json!({
+                    "id": "item-a",
+                    "name": "Beta",
+                    "count": 9,
+                    "active": false,
+                    "note": "updated",
+                    "nested": {"key": "new"}
+                }),
+            )
+            .await
+            .expect("update should succeed")
+            .expect("record should exist");
+        assert_eq!(updated["name"], "Beta");
+
+        let records = engine
+            .list_records("objects")
+            .await
+            .expect("list should succeed");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["name"], "Beta");
+
+        assert!(engine
+            .delete_json_record("objects", "item-a")
+            .await
+            .expect("delete should succeed"));
+        assert!(!engine
+            .delete_json_record("objects", "item-a")
+            .await
+            .expect("unknown delete should succeed"));
+    }
+
+    #[tokio::test]
+    async fn unknown_collection_and_invalid_metadata_return_storage_errors() {
+        let (_tempdir, engine) = test_engine(false).await;
+
+        let error = engine
+            .create_json_record("missing", json!({"name": "Unknown"}))
+            .await
+            .expect_err("unknown collection should fail");
+        assert!(matches!(error, StorageError::MissingSchema { .. }));
+
+        let error = engine
+            .create_json_record("objects", json!({"unexpected": true}))
+            .await
+            .expect_err("required name should fail");
+        assert!(matches!(error, StorageError::MetadataValidation { .. }));
+
+        assert_eq!(
+            engine
+                .get_record("objects", "999")
+                .await
+                .expect("lookup should succeed"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_replace_delete_and_record_delete_cleanup_work() {
+        let (_tempdir, engine) = test_engine(true).await;
+        let created = engine
+            .create_json_record("objects", json!({"id": "file-a", "name": "File"}))
+            .await
+            .expect("record should create");
+        assert_eq!(created["id"], "file-a");
+
+        let first = engine
+            .replace_payload("objects", "file-a", b"first")
+            .await
+            .expect("first payload should replace")
+            .expect("record should exist");
+        assert_eq!(std::fs::read(&first.1).unwrap(), b"first");
+
+        let second = engine
+            .replace_payload("objects", "file-a", b"second")
+            .await
+            .expect("second payload should replace")
+            .expect("record should exist");
+        assert!(!first.1.exists());
+        assert_eq!(std::fs::read(&second.1).unwrap(), b"second");
+
+        assert!(engine
+            .delete_payload("objects", "file-a")
+            .await
+            .expect("payload delete should succeed"));
+        assert!(!second.1.exists());
+        assert!(engine
+            .get_record("objects", "file-a")
+            .await
+            .expect("metadata lookup should succeed")
+            .is_some());
+
+        assert!(engine
+            .delete_json_record("objects", "file-a")
+            .await
+            .expect("record delete should succeed"));
+        assert!(!engine
+            .delete_payload("objects", "file-a")
+            .await
+            .expect("missing payload delete should succeed"));
+    }
+
+    #[tokio::test]
+    async fn stream_and_payload_write_failures_clean_up_files() {
+        let (_tempdir, engine) = test_engine(true).await;
+        engine
+            .create_json_record("objects", json!({"id": "stream-a", "name": "Stream"}))
+            .await
+            .expect("record should create");
+
+        let stream_error = engine
+            .store_record("objects", json!({"name": "Broken"}), FailingReader)
+            .await
+            .expect_err("stream failure should fail");
+        assert!(matches!(stream_error, StorageError::Io { .. }));
+
+        let objects_dir = _tempdir.path().join("objects");
+        if objects_dir.exists() {
+            assert_eq!(
+                std::fs::read_dir(objects_dir)
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .len(),
+                0
+            );
+        }
+
+        let tempdir = tempdir().expect("tempdir should create");
+        let blocked_storage = tempdir.path().join("blocked-storage");
+        std::fs::write(&blocked_storage, "not a directory").unwrap();
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(engine_schema(true)).unwrap(),
+        );
+        let blocked_engine = StorageEngine::in_memory(schemas, &blocked_storage)
+            .await
+            .expect("engine should initialize");
+
+        let error = blocked_engine
+            .store_record("objects", json!({"name": "Blocked"}), repeat(0_u8).take(1))
+            .await
+            .expect_err("payload path failure should fail");
+        assert!(matches!(error, StorageError::Io { .. }));
+    }
+
+    #[tokio::test]
+    async fn database_insert_and_update_failures_are_storage_errors() {
+        let (_tempdir, engine) = test_engine(false).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_inserts BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'reject insert'); END",
+        )
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+
+        let error = engine
+            .create_json_record("objects", json!({"name": "Blocked"}))
+            .await
+            .expect_err("insert trigger should fail");
+        assert!(matches!(error, StorageError::Sqlx { .. }));
+
+        sqlx::query("DROP TRIGGER reject_inserts")
+            .execute(&engine.pool)
+            .await
+            .unwrap();
+        let created = engine
+            .create_json_record("objects", json!({"id": "update-a", "name": "Before"}))
+            .await
+            .unwrap();
+        assert_eq!(created["name"], "Before");
+
+        sqlx::query(
+            "CREATE TRIGGER reject_updates BEFORE UPDATE ON records BEGIN SELECT RAISE(ABORT, 'reject update'); END",
+        )
+        .execute(&engine.pool)
+        .await
+        .unwrap();
+
+        let error = engine
+            .update_json_record(
+                "objects",
+                "update-a",
+                json!({"id": "update-a", "name": "After"}),
+            )
+            .await
+            .expect_err("update trigger should fail");
+        assert!(matches!(error, StorageError::Sqlx { .. }));
+
+        let unchanged = engine
+            .get_record("objects", "update-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged["name"], "Before");
     }
 }

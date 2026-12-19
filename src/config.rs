@@ -161,4 +161,67 @@ mod tests {
         assert!(config_path.exists());
         assert!(tempdir.path().join("schemas/object.schema.json").exists());
     }
+
+    #[test]
+    fn invalid_json_returns_parse_error() {
+        let tempdir = tempdir().expect("tempdir should create");
+        let config_path = tempdir.path().join("cloud.config.json");
+        fs::write(&config_path, "{not json").unwrap();
+
+        let error = AppConfig::load(&config_path).expect_err("invalid JSON should fail");
+        assert!(matches!(error, ConfigError::ParseConfig { path, .. } if path == config_path));
+    }
+
+    #[test]
+    fn missing_required_fields_return_parse_error() {
+        let tempdir = tempdir().expect("tempdir should create");
+        let config_path = tempdir.path().join("cloud.config.json");
+        fs::write(&config_path, r#"{"branding":{"name":"Missing fields"}}"#).unwrap();
+
+        let error = AppConfig::load(&config_path).expect_err("missing fields should fail");
+        assert!(matches!(error, ConfigError::ParseConfig { .. }));
+    }
+
+    #[test]
+    fn read_from_directory_returns_read_error() {
+        let tempdir = tempdir().expect("tempdir should create");
+        let error = AppConfig::load(tempdir.path()).expect_err("directory read should fail");
+        assert!(matches!(
+            error,
+            ConfigError::ReadConfig { path, .. } if path == tempdir.path()
+        ));
+    }
+
+    #[test]
+    fn default_values_and_tunnel_urls_are_available() {
+        let tempdir = tempdir().expect("tempdir should create");
+        let config_path = tempdir.path().join("cloud.config.json");
+        let config = AppConfig::load(&config_path).expect("defaults should load");
+
+        assert_eq!(config.tunnel_domain(), "localhost");
+        assert_eq!(config.tunnel_subdomain(), "api-basement");
+        assert_eq!(config.cors_origins, vec!["*"]);
+        assert_eq!(config.tunnel.mode.as_deref(), Some("lan"));
+
+        let config = AppConfig {
+            tunnel: Default::default(),
+            ..config
+        };
+        assert_eq!(config.tunnel_domain(), "cloud-shell.dev");
+        assert_eq!(config.tunnel_subdomain(), "local");
+    }
+
+    #[test]
+    fn default_workspace_write_failure_returns_read_error() {
+        let tempdir = tempdir().expect("tempdir should create");
+        let blocked_parent = tempdir.path().join("not-a-directory");
+        fs::write(&blocked_parent, "file").unwrap();
+        let config_path = blocked_parent.join("cloud.config.json");
+
+        let error = AppConfig::load(&config_path).expect_err("workspace creation should fail");
+        assert!(matches!(
+            error,
+            ConfigError::ReadConfig { path, .. } if path == config_path
+        ));
+    }
 }

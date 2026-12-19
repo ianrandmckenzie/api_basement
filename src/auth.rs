@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::Sha256;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 use crate::config::AppConfig;
@@ -30,9 +31,11 @@ pub enum AuthError {
     InvalidToken,
     #[error("invalid bearer header")]
     InvalidBearer,
+    #[error("authorization token is expired")]
+    ExpiredToken,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AuthManager {
     secret: Vec<u8>,
     secret_path: PathBuf,
@@ -51,7 +54,7 @@ impl AuthManager {
 
         let secret = match fs::read(&secret_path) {
             Ok(bytes) if !bytes.is_empty() => bytes,
-            Ok(_) | Err(_) => {
+            Ok(_) => {
                 let mut bytes = vec![0_u8; 32];
                 rand::thread_rng().fill_bytes(&mut bytes);
                 fs::write(&secret_path, &bytes).map_err(|source| AuthError::WriteSecret {
@@ -59,6 +62,21 @@ impl AuthManager {
                     source,
                 })?;
                 bytes
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                let mut bytes = vec![0_u8; 32];
+                rand::thread_rng().fill_bytes(&mut bytes);
+                fs::write(&secret_path, &bytes).map_err(|write_source| AuthError::WriteSecret {
+                    path: secret_path.clone(),
+                    source: write_source,
+                })?;
+                bytes
+            }
+            Err(source) => {
+                return Err(AuthError::ReadSecret {
+                    path: secret_path,
+                    source,
+                });
             }
         };
 
@@ -114,11 +132,25 @@ impl AuthManager {
             .decode(signature)
             .map_err(|_| AuthError::InvalidToken)?;
 
-        if expected_signature == provided_signature {
-            Ok(())
-        } else {
-            Err(AuthError::InvalidToken)
+        if expected_signature != provided_signature {
+            return Err(AuthError::InvalidToken);
         }
+
+        if let Ok(payload_bytes) = URL_SAFE_NO_PAD.decode(payload) {
+            if let Ok(payload_json) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) {
+                if let Some(exp) = payload_json.get("exp").and_then(Value::as_u64) {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if exp <= now {
+                        return Err(AuthError::ExpiredToken);
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn sign_jwt(&self, payload: &[u8]) -> String {
@@ -188,5 +220,53 @@ mod tests {
 
         assert_ne!(first, second);
         assert!(manager.secret_path().exists());
+    }
+
+    #[test]
+    fn bearer_token_validation_covers_success_missing_invalid_and_expired_tokens() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let manager =
+            AuthManager::load_or_create(Some(tempdir.path())).expect("auth manager should load");
+
+        let token = manager.sign_bearer_token(br#"{"role":"admin"}"#);
+        assert!(manager.verify_bearer(&format!("Bearer {token}")).is_ok());
+
+        assert!(matches!(
+            manager.verify_bearer(""),
+            Err(AuthError::InvalidBearer)
+        ));
+        assert!(matches!(
+            manager.verify_bearer("Basic abc"),
+            Err(AuthError::InvalidBearer)
+        ));
+        assert!(matches!(
+            manager.verify_bearer("Bearer invalid.token.value"),
+            Err(AuthError::InvalidToken)
+        ));
+
+        let expired = manager.sign_bearer_token(br#"{"exp":1}"#);
+        assert!(matches!(
+            manager.verify_bearer(&format!("Bearer {expired}")),
+            Err(AuthError::ExpiredToken)
+        ));
+    }
+
+    #[test]
+    fn secret_read_and_write_failures_are_distinct() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        fs::create_dir_all(tempdir.path().join(".cloud-shell/auth.secret")).unwrap();
+        let read_error =
+            AuthManager::load_or_create(Some(tempdir.path())).expect_err("read should fail");
+        assert!(matches!(
+            read_error,
+            AuthError::ReadSecret { path, .. }
+                if path == tempdir.path().join(".cloud-shell/auth.secret")
+        ));
+
+        let write_tempdir = tempfile::tempdir().expect("tempdir should create");
+        fs::write(write_tempdir.path().join(".cloud-shell"), "blocked").unwrap();
+        let write_error =
+            AuthManager::load_or_create(Some(write_tempdir.path())).expect_err("write should fail");
+        assert!(matches!(write_error, AuthError::WriteSecret { .. }));
     }
 }

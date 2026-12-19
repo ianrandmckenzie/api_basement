@@ -316,7 +316,9 @@ async fn auth_middleware(
 
     if let Err(error) = state.auth.verify_bearer(authorization) {
         let status = match error {
-            AuthError::InvalidBearer | AuthError::InvalidToken => StatusCode::UNAUTHORIZED,
+            AuthError::InvalidBearer | AuthError::InvalidToken | AuthError::ExpiredToken => {
+                StatusCode::UNAUTHORIZED
+            }
             AuthError::ReadSecret { .. } | AuthError::WriteSecret { .. } => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -839,35 +841,9 @@ async fn compatibility_create_handler(
     collection: &str,
     request: Request,
 ) -> axum::response::Response {
-    let body = match axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024).await {
-        Ok(body) => body,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response();
-        }
-    };
-    let metadata = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) => value,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid JSON body: {error}")})),
-            )
-                .into_response();
-        }
-    };
-
-    match state.storage.create_json_record(collection, metadata).await {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
-        Err(error) => (
-            match_storage_error(&error),
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
-    }
+    collection_create_handler(State(state), AxumPath(collection.to_string()), request)
+        .await
+        .into_response()
 }
 
 fn match_storage_error(error: &StorageError) -> StatusCode {
@@ -1294,6 +1270,140 @@ mod tests {
             "bytes 2-5/10"
         );
 
+        for (range, expected_status, expected_content_range) in [
+            (
+                "bytes=2-",
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 2-9/10"),
+            ),
+            (
+                "bytes=-3",
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 7-9/10"),
+            ),
+            ("bytes=20-", StatusCode::RANGE_NOT_SATISFIABLE, None),
+            ("bytes=bad", StatusCode::RANGE_NOT_SATISFIABLE, None),
+            ("bytes=7-2", StatusCode::RANGE_NOT_SATISFIABLE, None),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/api/v1/objects/{id}/file"))
+                        .header(
+                            axum::http::header::AUTHORIZATION,
+                            format!("Bearer {bearer}"),
+                        )
+                        .header(header::RANGE, range)
+                        .body(Body::empty())
+                        .expect("request should build"),
+                )
+                .await
+                .expect("request should succeed");
+            assert_eq!(response.status(), expected_status);
+            if let Some(content_range) = expected_content_range {
+                assert_eq!(response.headers()[header::CONTENT_RANGE], content_range);
+            }
+        }
+
+        file_storage
+            .replace_payload("objects", &id, b"")
+            .await
+            .expect("empty payload should be replaced")
+            .expect("record should exist");
+        let empty_response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/objects/{id}/file"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {bearer}"),
+                    )
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(empty_response.status(), StatusCode::OK);
+        assert_eq!(empty_response.headers()[header::CONTENT_LENGTH], "0");
+
+        file_storage
+            .replace_payload("objects", &id, b"0123456789")
+            .await
+            .expect("payload should be restored")
+            .expect("record should exist");
+
+        let replace_payload = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/objects/{id}/file"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {bearer}"),
+                    )
+                    .body(Body::from("abcdefghij"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(replace_payload.status(), StatusCode::OK);
+
+        let unknown_payload_put = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1/objects/999999/file")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {bearer}"),
+                    )
+                    .body(Body::from("missing"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(unknown_payload_put.status(), StatusCode::NOT_FOUND);
+
+        let delete_payload = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/objects/{id}/file"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {bearer}"),
+                    )
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(delete_payload.status(), StatusCode::NO_CONTENT);
+
+        let metadata_after_payload_delete = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/objects/{id}"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {bearer}"),
+                    )
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(metadata_after_payload_delete.status(), StatusCode::OK);
+
         let preflight = router
             .clone()
             .oneshot(
@@ -1426,5 +1536,455 @@ mod tests {
 
         assert!(parsed.as_array().expect("json array").len() >= 1);
         assert_eq!(parsed[0]["name"], "Recent Object");
+    }
+
+    fn test_config(cors_origins: Vec<String>, custom_endpoints: Vec<CustomEndpoint>) -> AppConfig {
+        AppConfig {
+            branding: crate::config::Branding {
+                name: "api_basement".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: vec!["schemas/objects.schema.json".into()],
+            custom_endpoints,
+            cors_origins,
+            tunnel: Default::default(),
+        }
+    }
+
+    fn bearer_for(auth: &AuthManager, config: &AppConfig) -> String {
+        auth.sign_setup_token(config)
+            .split_once("token=")
+            .map(|(_, token)| token.to_string())
+            .expect("setup token should contain bearer jwt")
+    }
+
+    #[test]
+    fn parse_range_covers_closed_open_suffix_empty_and_invalid_ranges() {
+        assert!(matches!(parse_range(None, 10), Err(None)));
+        assert!(matches!(parse_range(None, 0), Ok((0, 0))));
+        assert!(matches!(parse_range(Some("bytes=2-5"), 10), Ok((2, 5))));
+        assert!(matches!(parse_range(Some("bytes=5-"), 10), Ok((5, 9))));
+        assert!(matches!(parse_range(Some("bytes=-3"), 10), Ok((7, 9))));
+        assert!(matches!(parse_range(Some("bytes=2-100"), 10), Ok((2, 9))));
+        assert!(matches!(parse_range(Some("bytes=20-30"), 10), Err(Some(_))));
+        assert!(matches!(parse_range(Some("bytes=7-2"), 10), Err(Some(_))));
+        assert!(matches!(parse_range(Some("items=2-5"), 10), Err(Some(_))));
+        assert!(matches!(parse_range(Some("bytes=-0"), 10), Err(Some(_))));
+        assert!(matches!(
+            parse_range(Some("bytes=abc-def"), 10),
+            Err(Some(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_custom_method_and_route_helpers_are_testable() {
+        let invalid = CustomEndpoint {
+            method: "PATCH".to_string(),
+            path: "/api/v1/invalid".to_string(),
+            sql_query: "SELECT 1".to_string(),
+        };
+        assert!(matches!(
+            method_router_for(&invalid),
+            Err(ServerError::InvalidMethod { .. })
+        ));
+
+        assert_eq!(
+            collection_name_from_schema_path(Path::new("schemas/objects.schema.json")),
+            Some("objects".to_string())
+        );
+        assert_eq!(
+            collection_name_from_schema_path(Path::new("objects.json")),
+            Some("objects".to_string())
+        );
+        assert_eq!(collection_name_from_schema_path(Path::new("")), None);
+        assert_eq!(
+            resolve_config_path(Some(Path::new("/project")), Path::new("schemas/a.json")),
+            PathBuf::from("/project/schemas/a.json")
+        );
+        assert_eq!(
+            resolve_config_path(None, Path::new("schemas/a.json")),
+            PathBuf::from("schemas/a.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn public_routes_auth_and_json_crud_validation_work() {
+        let auth_tempdir = tempdir().expect("tempdir should create");
+        let auth = AuthManager::load_or_create(Some(auth_tempdir.path()))
+            .expect("auth manager should initialize");
+        let config = test_config(vec!["http://allowed.example".to_string()], vec![]);
+
+        let storage_tempdir = tempdir().expect("storage tempdir should create");
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"}
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+                "x-file-upload": true
+            }))
+            .expect("schema should compile"),
+        );
+        let storage = StorageEngine::in_memory(schemas, storage_tempdir.path())
+            .await
+            .expect("storage should initialize");
+        let router = build_router(&config, storage, auth.clone()).expect("router should build");
+        let bearer = bearer_for(&auth, &config);
+
+        for uri in ["/", "/api/health", "/sdk/client.js"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("request should build"),
+                )
+                .await
+                .expect("request should succeed");
+            assert!(response.status().is_success(), "{uri} should be public");
+        }
+
+        let missing_auth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/objects")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let unknown_collection = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/missing")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(unknown_collection.status(), StatusCode::NOT_FOUND);
+
+        let invalid_json = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/objects")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{bad"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(invalid_json.status(), StatusCode::BAD_REQUEST);
+
+        let missing_name = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/objects")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"unexpected":true}"#))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(missing_name.status(), StatusCode::BAD_REQUEST);
+
+        let extra_field = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/objects")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Alpha","extra":true}"#))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(extra_field.status(), StatusCode::BAD_REQUEST);
+
+        let create = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/objects")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Alpha"}"#))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(create.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let id = created["id"].as_str().unwrap_or("").to_string();
+        assert!(!id.is_empty());
+
+        let get_by_number = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/objects/{id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(get_by_number.status(), StatusCode::OK);
+
+        let put = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/objects/{id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Beta"}"#))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let unknown_put = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1/objects/999999")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Missing"}"#))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(unknown_put.status(), StatusCode::NOT_FOUND);
+
+        let unknown_delete = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/objects/999999")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(unknown_delete.status(), StatusCode::NOT_FOUND);
+
+        let allowed_preflight = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/objects")
+                    .header(header::ORIGIN, "http://allowed.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(
+            allowed_preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "http://allowed.example"
+        );
+
+        let denied_preflight = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/objects")
+                    .header(header::ORIGIN, "http://denied.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert!(denied_preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn multipart_aliases_ranges_and_custom_sql_failures_work() {
+        let auth_tempdir = tempdir().expect("tempdir should create");
+        let auth = AuthManager::load_or_create(Some(auth_tempdir.path()))
+            .expect("auth manager should initialize");
+
+        let mut config = test_config(
+            vec!["*".to_string()],
+            vec![CustomEndpoint {
+                method: "GET".to_string(),
+                path: "/api/v1/broken".to_string(),
+                sql_query: "SELECT * FROM table_that_does_not_exist".to_string(),
+            }],
+        );
+        config.schema_paths = vec![
+            "schemas/tracks.schema.json".into(),
+            "schemas/playlists.schema.json".into(),
+            "schemas/media.schema.json".into(),
+        ];
+
+        let storage_tempdir = tempdir().expect("storage tempdir should create");
+        let mut schemas = HashMap::new();
+        for collection in ["tracks", "playlists", "media"] {
+            schemas.insert(
+                collection.to_string(),
+                StorageEngine::collection_schema_from_value(json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {"name": {"type":"string"}},
+                    "required": ["name"],
+                    "additionalProperties": false,
+                    "x-file-upload": true
+                }))
+                .expect("schema should compile"),
+            );
+        }
+        let storage = StorageEngine::in_memory(schemas, storage_tempdir.path())
+            .await
+            .expect("storage should initialize");
+        let router = build_router(&config, storage, auth.clone()).expect("router should build");
+        let bearer = bearer_for(&auth, &config);
+
+        let multipart_success = "--test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"name\":\"Track\"}\r\n--test\r\nContent-Disposition: form-data; name=\"payload\"; filename=\"track.bin\"\r\nContent-Type: application/octet-stream\r\n\r\npayload-data\r\n--test--\r\n";
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tracks")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                    .body(Body::from(multipart_success))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let missing_metadata = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tracks")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                    .body(Body::from("--test\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--test--\r\n"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(missing_metadata.status(), StatusCode::BAD_REQUEST);
+
+        let missing_file = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tracks")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                    .body(Body::from("--test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"name\":\"NoFile\"}\r\n--test--\r\n"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(missing_file.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_metadata = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/tracks")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                    .body(Body::from("--test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{bad\r\n--test\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--test--\r\n"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(invalid_metadata.status(), StatusCode::BAD_REQUEST);
+
+        for uri in ["/api/tracks", "/api/playlists", "/api/media"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                        .body(Body::empty())
+                        .expect("request should build"),
+                )
+                .await
+                .expect("request should succeed");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let broken_sql = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/broken")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(broken_sql.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let invalid_token = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/broken")
+                    .header(header::AUTHORIZATION, "Bearer invalid.token.value")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(invalid_token.status(), StatusCode::UNAUTHORIZED);
     }
 }

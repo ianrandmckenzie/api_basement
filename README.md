@@ -111,3 +111,20 @@ If you are using a provider such as Cloudflare Tunnel, keep the DNS record point
 - Run commands from the repository root so relative config paths resolve correctly.
 - The sample config is intended to be edited before production use.
 - `cargo tauri dev` launches the desktop shell, while `cargo run -- serve ...` launches the daemon-only path.
+
+## Coverage
+
+Generate LCOV and HTML coverage reports for the root application and desktop crate:
+
+```bash
+./scripts/coverage.sh
+```
+
+The reports are written to `target/coverage/`:
+
+- `target/coverage/lcov/root.info`
+- `target/coverage/lcov/desktop.info`
+- `target/coverage/html/root/`
+- `target/coverage/html/desktop/`
+
+The script prints a coverage summary and writes `target/coverage/coverage-summary.md`. It uses a soft 75% root line-coverage threshold during the Phase 2 ratchet; report generation does not fail solely because coverage is below that threshold.

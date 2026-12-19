@@ -269,4 +269,121 @@ mod tests {
             "original"
         );
     }
+
+    #[test]
+    fn export_requires_config_css_and_schemas() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let root = tempdir.path();
+        fs::create_dir_all(root.join("schemas")).unwrap();
+
+        let error =
+            export_workspace_snapshot(root).expect_err("missing required config should fail");
+        assert!(matches!(
+            error,
+            WorkspaceError::InvalidSnapshotPath { path }
+                if path == root.join("cloud.config.json")
+        ));
+
+        fs::write(root.join("cloud.config.json"), "{}").unwrap();
+        let error = export_workspace_snapshot(root).expect_err("missing required CSS should fail");
+        assert!(matches!(
+            error,
+            WorkspaceError::InvalidSnapshotPath { path }
+                if path == root.join("styles/custom.css")
+        ));
+    }
+
+    #[test]
+    fn export_requires_schema_directory() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let root = tempdir.path();
+        fs::create_dir_all(root.join("styles")).unwrap();
+        fs::write(root.join("cloud.config.json"), "{}").unwrap();
+        fs::write(root.join("styles/custom.css"), "body {}").unwrap();
+
+        let error =
+            export_workspace_snapshot(root).expect_err("missing schema directory should fail");
+        assert!(matches!(
+            error,
+            WorkspaceError::InvalidSnapshotPath { path }
+                if path == root.join("schemas")
+        ));
+    }
+
+    #[test]
+    fn restore_rejects_missing_or_non_directory_snapshot() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let root = tempdir.path();
+        let missing = root.join("missing");
+
+        let error =
+            restore_workspace_snapshot(root, &missing).expect_err("missing snapshot should fail");
+        assert!(matches!(
+            error,
+            WorkspaceError::InvalidSnapshotPath { path }
+                if path == missing
+        ));
+
+        let file = root.join("snapshot.txt");
+        fs::write(&file, "not a directory").unwrap();
+        let error = restore_workspace_snapshot(root, &file).expect_err("file snapshot should fail");
+        assert!(matches!(
+            error,
+            WorkspaceError::InvalidSnapshotPath { path }
+                if path == file
+        ));
+    }
+
+    #[test]
+    fn restore_removes_optional_paths_missing_from_snapshot() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let root = tempdir.path();
+        let snapshot = root.join("snapshot");
+        fs::create_dir_all(snapshot.join("styles")).unwrap();
+        fs::create_dir_all(snapshot.join("schemas")).unwrap();
+        fs::write(snapshot.join("cloud.config.json"), "{}").unwrap();
+        fs::write(snapshot.join("styles/custom.css"), "body {}").unwrap();
+
+        fs::create_dir_all(root.join(".cloud-shell/storage")).unwrap();
+        fs::write(root.join(".cloud-shell/state.db"), b"stale").unwrap();
+        fs::write(root.join(".cloud-shell/storage/stale.txt"), "stale").unwrap();
+
+        restore_workspace_snapshot(root, &snapshot).expect("snapshot should restore");
+
+        assert!(!root.join(".cloud-shell/state.db").exists());
+        assert!(!root.join(".cloud-shell/storage").exists());
+    }
+
+    #[test]
+    fn copy_tree_handles_files_and_nested_directories() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let source = tempdir.path().join("source");
+        let destination = tempdir.path().join("destination");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/file.txt"), "nested").unwrap();
+
+        copy_tree(&source, &destination).expect("tree should copy");
+        assert_eq!(
+            fs::read_to_string(destination.join("nested/file.txt")).unwrap(),
+            "nested"
+        );
+
+        let file_destination = tempdir.path().join("file-copy.txt");
+        copy_tree(&source.join("nested/file.txt"), &file_destination).expect("file should copy");
+        assert_eq!(fs::read_to_string(file_destination).unwrap(), "nested");
+    }
+
+    #[test]
+    fn remove_path_handles_files_and_directories() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let file = tempdir.path().join("file");
+        let directory = tempdir.path().join("directory");
+        fs::write(&file, "file").unwrap();
+        fs::create_dir_all(&directory).unwrap();
+
+        remove_path(&file).unwrap();
+        remove_path(&directory).unwrap();
+        assert!(!file.exists());
+        assert!(!directory.exists());
+    }
 }
