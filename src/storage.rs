@@ -24,6 +24,7 @@ pub struct CollectionSchema {
     validator: JSONSchema,
     file_upload: bool,
     property_names: Vec<String>,
+    cascade_remove_from: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -105,22 +106,40 @@ impl StorageEngine {
             .map(|properties| properties.keys().cloned().collect())
             .unwrap_or_default();
 
-        let validator =
-            JSONSchema::compile(&schema_json).map_err(|source| StorageError::SchemaCompile {
+        let cascade_remove_from = schema_json
+            .get("x-cascade-remove-from")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut validator_schema = schema_json.clone();
+        if let Value::Object(schema) = &mut validator_schema {
+            schema.insert("additionalProperties".to_string(), Value::Bool(true));
+        }
+        let validator = JSONSchema::compile(&validator_schema).map_err(|source| {
+            StorageError::SchemaCompile {
                 message: source.to_string(),
-            })?;
+            }
+        })?;
 
         Ok(CollectionSchema {
             validator,
             file_upload,
             property_names,
+            cascade_remove_from,
         })
     }
 
     pub async fn list_records(&self, collection_id: &str) -> Result<Vec<Value>, StorageError> {
         let rows = sqlx::query(
             r#"
-            SELECT id, metadata_json
+            SELECT id, data_json, metadata_json
             FROM records
             WHERE collection_id = ?1
             ORDER BY id ASC
@@ -136,10 +155,13 @@ impl StorageEngine {
         for row in rows {
             let integer_id: i64 =
                 sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
-            let metadata_json: String = sqlx::Row::try_get(&row, "metadata_json")
-                .map_err(|source| StorageError::Sqlx { source })?;
-            let mut metadata: Value =
-                serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+            let metadata_json: Option<String> = sqlx::Row::try_get(&row, "data_json")
+                .ok()
+                .or_else(|| sqlx::Row::try_get(&row, "metadata_json").ok());
+            let mut metadata: Value = metadata_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| json!({}));
             if let Value::Object(map) = &mut metadata {
                 map.entry("id".to_string())
                     .or_insert(Value::String(integer_id.to_string()));
@@ -182,10 +204,10 @@ impl StorageEngine {
     ) -> Result<Option<Value>, StorageError> {
         let rows = sqlx::query(
             r#"
-            SELECT id, metadata_json
+            SELECT id, data_json, metadata_json
             FROM records
             WHERE collection_id = ?1
-              AND (CAST(id AS TEXT) = ?2 OR json_extract(metadata_json, '$.id') = ?2)
+              AND (CAST(id AS TEXT) = ?2 OR json_extract(COALESCE(data_json, metadata_json), '$.id') = ?2)
             LIMIT 1
             "#,
         )
@@ -195,19 +217,54 @@ impl StorageEngine {
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
 
-        let Some(row) = rows.into_iter().next() else {
+        if let Some(row) = rows.into_iter().next() {
+            let integer_id: i64 =
+                sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
+            let metadata_json: Option<String> = sqlx::Row::try_get(&row, "data_json")
+                .ok()
+                .or_else(|| sqlx::Row::try_get(&row, "metadata_json").ok());
+            let mut metadata: Value = metadata_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Value::Object(map) = &mut metadata {
+                map.entry("id".to_string())
+                    .or_insert(Value::String(integer_id.to_string()));
+            }
+            return Ok(Some(metadata));
+        }
+
+        self.get_collection_table_record(collection_id, id).await
+    }
+
+    async fn get_collection_table_record(
+        &self,
+        collection_id: &str,
+        id: &str,
+    ) -> Result<Option<Value>, StorageError> {
+        let row = sqlx::query(&format!(
+            "SELECT * FROM {} WHERE id = ?1 LIMIT 1",
+            quoted_identifier(collection_id)
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        let Some(row) = row else {
             return Ok(None);
         };
-
-        let integer_id: i64 =
-            sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
-        let metadata_json: String = sqlx::Row::try_get(&row, "metadata_json")
-            .map_err(|source| StorageError::Sqlx { source })?;
-        let mut metadata: Value =
-            serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+        let mut metadata = Map::new();
+        for (index, column) in row.columns().iter().enumerate() {
+            let value = table_cell_to_json(&row, index);
+            if !value.is_null() || column.name() == "id" {
+                metadata.insert(column.name().to_string(), value);
+            }
+        }
+        let mut metadata = Value::Object(metadata);
         if let Value::Object(map) = &mut metadata {
             map.entry("id".to_string())
-                .or_insert(Value::String(integer_id.to_string()));
+                .or_insert(Value::String(id.to_string()));
         }
         Ok(Some(metadata))
     }
@@ -219,10 +276,10 @@ impl StorageEngine {
     ) -> Result<Option<(i64, Value, Option<PathBuf>, i64)>, StorageError> {
         let row = sqlx::query(
             r#"
-            SELECT id, metadata_json, payload_path, bytes_written
+            SELECT id, data_json, metadata_json, payload_path, bytes_written
             FROM records
             WHERE collection_id = ?1
-              AND (CAST(id AS TEXT) = ?2 OR json_extract(metadata_json, '$.id') = ?2)
+              AND (CAST(id AS TEXT) = ?2 OR json_extract(COALESCE(data_json, metadata_json), '$.id') = ?2)
             LIMIT 1
             "#,
         )
@@ -232,25 +289,89 @@ impl StorageEngine {
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
 
-        let Some(row) = row else {
+        if let Some(row) = row {
+            let integer_id: i64 =
+                sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
+            let metadata_json: Option<String> = sqlx::Row::try_get(&row, "data_json")
+                .ok()
+                .or_else(|| sqlx::Row::try_get(&row, "metadata_json").ok());
+            let payload_path: Option<String> = sqlx::Row::try_get(&row, "payload_path")
+                .map_err(|source| StorageError::Sqlx { source })?;
+            let bytes_written: i64 = sqlx::Row::try_get(&row, "bytes_written")
+                .map_err(|source| StorageError::Sqlx { source })?;
+            let metadata: Value = metadata_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| json!({}));
+
+            return Ok(Some((
+                integer_id,
+                metadata,
+                payload_path.map(PathBuf::from),
+                bytes_written,
+            )));
+        }
+
+        let Some(metadata) = self.get_collection_table_record(collection_id, id).await? else {
             return Ok(None);
         };
+        Ok(Some((0, metadata, None, 0)))
+    }
 
-        let integer_id: i64 =
-            sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
-        let metadata_json: String = sqlx::Row::try_get(&row, "metadata_json")
-            .map_err(|source| StorageError::Sqlx { source })?;
-        let payload_path: Option<String> = sqlx::Row::try_get(&row, "payload_path")
-            .map_err(|source| StorageError::Sqlx { source })?;
-        let bytes_written: i64 = sqlx::Row::try_get(&row, "bytes_written")
-            .map_err(|source| StorageError::Sqlx { source })?;
-        let metadata: Value = serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+    pub async fn get_record_file(
+        &self,
+        collection_id: &str,
+        id: &str,
+    ) -> Result<Option<(i64, Value, Option<PathBuf>, i64, String)>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, data_json, metadata_json, payload_path, bytes_written, content_type
+            FROM records
+            WHERE collection_id = ?1
+              AND (CAST(id AS TEXT) = ?2 OR json_extract(COALESCE(data_json, metadata_json), '$.id') = ?2)
+            LIMIT 1
+            "#,
+        )
+        .bind(collection_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
 
+        if let Some(row) = row {
+            let integer_id: i64 =
+                sqlx::Row::try_get(&row, "id").map_err(|source| StorageError::Sqlx { source })?;
+            let metadata_json: Option<String> = sqlx::Row::try_get(&row, "data_json")
+                .ok()
+                .or_else(|| sqlx::Row::try_get(&row, "metadata_json").ok());
+            let payload_path: Option<String> = sqlx::Row::try_get(&row, "payload_path")
+                .map_err(|source| StorageError::Sqlx { source })?;
+            let bytes_written: i64 = sqlx::Row::try_get(&row, "bytes_written")
+                .map_err(|source| StorageError::Sqlx { source })?;
+            let content_type: String = sqlx::Row::try_get(&row, "content_type")
+                .unwrap_or_else(|_| "application/octet-stream".to_string());
+            let metadata = metadata_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| json!({}));
+            return Ok(Some((
+                integer_id,
+                metadata,
+                payload_path.map(PathBuf::from),
+                bytes_written,
+                content_type,
+            )));
+        }
+
+        let Some(metadata) = self.get_collection_table_record(collection_id, id).await? else {
+            return Ok(None);
+        };
         Ok(Some((
-            integer_id,
+            0,
             metadata,
-            payload_path.map(PathBuf::from),
-            bytes_written,
+            None,
+            0,
+            "application/octet-stream".to_string(),
         )))
     }
 
@@ -271,11 +392,15 @@ impl StorageEngine {
 
         let result = sqlx::query(
             r#"
-            INSERT INTO records (collection_id, metadata_json, payload_json, payload_path, bytes_written)
-            VALUES (?1, ?2, ?3, NULL, 0)
+            INSERT INTO records (
+                collection_id, data_json, metadata_json, payload_json,
+                payload_path, bytes_written, created_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, NULL, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             "#,
         )
         .bind(collection_id)
+        .bind(metadata.to_string())
         .bind(metadata.to_string())
         .bind(json!({"stored": false, "bytes_written": 0}).to_string())
         .execute(&self.pool)
@@ -283,14 +408,27 @@ impl StorageEngine {
         .map_err(|source| StorageError::Sqlx { source })?;
 
         let integer_id = result.last_insert_rowid();
-        self.sync_collection_table(collection_id, integer_id, &metadata)
-            .await?;
-
         let mut created = metadata;
         if let Value::Object(map) = &mut created {
             map.entry("id".to_string())
                 .or_insert(Value::String(integer_id.to_string()));
         }
+        sqlx::query(
+            r#"
+            UPDATE records
+            SET data_json = ?1,
+                metadata_json = ?1,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?2
+            "#,
+        )
+        .bind(created.to_string())
+        .bind(integer_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+        self.sync_collection_table(collection_id, integer_id, &created)
+            .await?;
         Ok(created)
     }
 
@@ -306,18 +444,41 @@ impl StorageEngine {
                 .ok_or_else(|| StorageError::MissingSchema {
                     collection_id: collection_id.to_owned(),
                 })?;
-        schema.validate(&metadata)?;
-
         let found = self.get_record_with_payload(collection_id, id).await?;
-        let Some((integer_id, old_metadata, _, _)) = found else {
-            return Ok(None);
+        let (integer_id, merged_metadata) = if let Some((integer_id, old_metadata, _, _)) = found {
+            let mut merged = old_metadata;
+            if let (Value::Object(old), Value::Object(update)) = (&mut merged, &metadata) {
+                merge_json_object(old, update);
+            } else {
+                merged = metadata.clone();
+            }
+            if let Value::Object(map) = &mut merged {
+                map.entry("id".to_string())
+                    .or_insert(Value::String(id.to_string()));
+            }
+            (integer_id, merged)
+        } else {
+            let mut merged = metadata.clone();
+            if let Value::Object(map) = &mut merged {
+                map.entry("id".to_string())
+                    .or_insert(Value::String(id.to_string()));
+            }
+            (0, merged)
         };
 
-        if let Some(old_id) = old_metadata
-            .get("id")
-            .map(json_value_to_text)
-            .filter(|value| !value.is_empty())
-        {
+        schema.validate(&merged_metadata)?;
+
+        let table_record_exists = integer_id == 0
+            && self
+                .get_collection_table_record(collection_id, id)
+                .await?
+                .is_some();
+        let old_id = self
+            .get_collection_table_record(collection_id, id)
+            .await?
+            .and_then(|record| record.get("id").map(json_value_to_text))
+            .unwrap_or_else(|| id.to_string());
+        if !old_id.is_empty() {
             let _ = sqlx::query(&format!(
                 "DELETE FROM {} WHERE id = ?1",
                 quoted_identifier(collection_id)
@@ -327,23 +488,71 @@ impl StorageEngine {
             .await;
         }
 
+        if integer_id == 0 {
+            if !table_record_exists {
+                return Ok(None);
+            }
+            let record_id = merged_metadata
+                .get("id")
+                .map(json_value_to_text)
+                .unwrap_or_else(|| id.to_string());
+            let table_exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(collection_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+            if table_exists == 0 {
+                return Ok(None);
+            }
+
+            let result = sqlx::query(
+                r#"
+                INSERT INTO records (
+                    collection_id, data_json, metadata_json, payload_json,
+                    payload_path, bytes_written, created_at, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, NULL, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                "#,
+            )
+            .bind(collection_id)
+            .bind(merged_metadata.to_string())
+            .bind(merged_metadata.to_string())
+            .bind(json!({"stored": false, "bytes_written": 0}).to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+            let integer_id = result.last_insert_rowid();
+            self.sync_collection_table(collection_id, integer_id, &merged_metadata)
+                .await?;
+            let mut updated = merged_metadata;
+            if let Value::Object(map) = &mut updated {
+                map.entry("id".to_string())
+                    .or_insert(Value::String(record_id));
+            }
+            return Ok(Some(updated));
+        }
+
         sqlx::query(
             r#"
             UPDATE records
-            SET metadata_json = ?1
+            SET data_json = ?1,
+                metadata_json = ?1,
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ?2
             "#,
         )
-        .bind(metadata.to_string())
+        .bind(merged_metadata.to_string())
         .bind(integer_id)
         .execute(&self.pool)
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
 
-        self.sync_collection_table(collection_id, integer_id, &metadata)
+        self.sync_collection_table(collection_id, integer_id, &merged_metadata)
             .await?;
 
-        let mut updated = metadata;
+        let mut updated = merged_metadata;
         if let Value::Object(map) = &mut updated {
             map.entry("id".to_string())
                 .or_insert(Value::String(integer_id.to_string()));
@@ -357,15 +566,20 @@ impl StorageEngine {
         id: &str,
     ) -> Result<bool, StorageError> {
         let found = self.get_record_with_payload(collection_id, id).await?;
-        let Some((integer_id, metadata, payload_path, _)) = found else {
-            return Ok(false);
-        };
+        let (integer_id, metadata, payload_path) =
+            if let Some((integer_id, metadata, payload_path, _)) = found {
+                (Some(integer_id), Some(metadata), payload_path)
+            } else {
+                (None, None, None)
+            };
 
-        sqlx::query("DELETE FROM records WHERE id = ?1")
-            .bind(integer_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|source| StorageError::Sqlx { source })?;
+        if let Some(integer_id) = integer_id {
+            sqlx::query("DELETE FROM records WHERE id = ?1")
+                .bind(integer_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|source| StorageError::Sqlx { source })?;
+        }
 
         sqlx::query(&format!(
             "DELETE FROM {} WHERE id = ?1",
@@ -375,22 +589,50 @@ impl StorageEngine {
         .execute(&self.pool)
         .await
         .ok();
-        if let Some(record_id) = metadata
-            .get("id")
-            .map(json_value_to_text)
-            .filter(|value| !value.is_empty())
-        {
-            let _ = sqlx::query(&format!(
+        if let Some(metadata) = metadata.as_ref() {
+            if let Some(record_id) = metadata
+                .get("id")
+                .map(json_value_to_text)
+                .filter(|value| !value.is_empty())
+            {
+                let _ = sqlx::query(&format!(
+                    "DELETE FROM {} WHERE id = ?1",
+                    quoted_identifier(collection_id)
+                ))
+                .bind(record_id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+
+        if integer_id.is_none() && metadata.is_none() {
+            let table_result = sqlx::query(&format!(
                 "DELETE FROM {} WHERE id = ?1",
                 quoted_identifier(collection_id)
             ))
-            .bind(record_id)
+            .bind(id)
             .execute(&self.pool)
-            .await;
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+            if table_result.rows_affected() == 0 {
+                return Ok(false);
+            }
         }
 
         if let Some(payload_path) = payload_path {
             let _ = fs::remove_file(payload_path).await;
+        }
+
+        if let Some(metadata) = metadata {
+            let record_id = metadata
+                .get("id")
+                .map(json_value_to_text)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| id.to_string());
+            self.apply_cascade_cleanup(collection_id, &record_id)
+                .await?;
+        } else {
+            self.apply_cascade_cleanup(collection_id, id).await?;
         }
 
         Ok(true)
@@ -401,6 +643,22 @@ impl StorageEngine {
         collection_id: &str,
         id: &str,
         payload: &[u8],
+    ) -> Result<Option<(i64, PathBuf)>, StorageError> {
+        self.replace_payload_with_content_type(
+            collection_id,
+            id,
+            payload,
+            "application/octet-stream",
+        )
+        .await
+    }
+
+    pub async fn replace_payload_with_content_type(
+        &self,
+        collection_id: &str,
+        id: &str,
+        payload: &[u8],
+        content_type: &str,
     ) -> Result<Option<(i64, PathBuf)>, StorageError> {
         let found = self.get_record_with_payload(collection_id, id).await?;
         let Some((integer_id, _, old_payload_path, _)) = found else {
@@ -423,8 +681,12 @@ impl StorageEngine {
         let update_result = sqlx::query(
             r#"
             UPDATE records
-            SET payload_json = ?1, payload_path = ?2, bytes_written = ?3
-            WHERE id = ?4
+            SET payload_json = ?1,
+                payload_path = ?2,
+                bytes_written = ?3,
+                content_type = ?4,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?5
             "#,
         )
         .bind(
@@ -433,6 +695,7 @@ impl StorageEngine {
         )
         .bind(file_path.to_string_lossy().to_string())
         .bind(bytes_written)
+        .bind(content_type)
         .bind(integer_id)
         .execute(&self.pool)
         .await;
@@ -461,7 +724,11 @@ impl StorageEngine {
         sqlx::query(
             r#"
             UPDATE records
-            SET payload_json = ?1, payload_path = NULL, bytes_written = 0
+            SET payload_json = ?1,
+                payload_path = NULL,
+                bytes_written = 0,
+                content_type = 'application/octet-stream',
+                updated_at = CURRENT_TIMESTAMP
             WHERE id = ?2
             "#,
         )
@@ -482,7 +749,26 @@ impl StorageEngine {
         &self,
         collection_id: &str,
         metadata: Value,
+        payload_stream: R,
+    ) -> Result<StoredRecord, StorageError>
+    where
+        R: AsyncRead + Unpin + Send,
+    {
+        self.store_record_with_content_type(
+            collection_id,
+            metadata,
+            payload_stream,
+            "application/octet-stream",
+        )
+        .await
+    }
+
+    pub async fn store_record_with_content_type<R>(
+        &self,
+        collection_id: &str,
+        metadata: Value,
         mut payload_stream: R,
+        content_type: &str,
     ) -> Result<StoredRecord, StorageError>
     where
         R: AsyncRead + Unpin + Send,
@@ -560,15 +846,23 @@ impl StorageEngine {
 
         let insert_result = sqlx::query(
             r#"
-            INSERT INTO records (collection_id, metadata_json, payload_json, payload_path, bytes_written)
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            INSERT INTO records (
+                collection_id, data_json, metadata_json, payload_json,
+                payload_path, bytes_written, content_type, created_at, updated_at
+            )
+            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             "#,
         )
         .bind(collection_id)
         .bind(metadata.to_string())
         .bind(payload_json.to_string())
-        .bind(payload_path.as_ref().map(|path| path.to_string_lossy().to_string()))
+        .bind(
+            payload_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string()),
+        )
         .bind(bytes_written as i64)
+        .bind(content_type)
         .execute(&self.pool)
         .await;
         let result = match insert_result {
@@ -582,8 +876,26 @@ impl StorageEngine {
         };
 
         let integer_id = result.last_insert_rowid();
+        let mut stored_metadata = metadata;
+        if let Value::Object(map) = &mut stored_metadata {
+            map.entry("id".to_string())
+                .or_insert(Value::String(integer_id.to_string()));
+        }
+        let _ = sqlx::query(
+            r#"
+            UPDATE records
+            SET data_json = ?1,
+                metadata_json = ?1,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?2
+            "#,
+        )
+        .bind(stored_metadata.to_string())
+        .bind(integer_id)
+        .execute(&self.pool)
+        .await;
         if let Err(error) = self
-            .sync_collection_table(collection_id, integer_id, &metadata)
+            .sync_collection_table(collection_id, integer_id, &stored_metadata)
             .await
         {
             let _ = sqlx::query("DELETE FROM records WHERE id = ?1")
@@ -613,7 +925,10 @@ impl StorageEngine {
                 payload_json TEXT NOT NULL,
                 payload_path TEXT,
                 bytes_written INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                data_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             "#,
         )
@@ -621,9 +936,117 @@ impl StorageEngine {
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
 
+        let table_columns = sqlx::query("PRAGMA table_info(records)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+        let column_names = table_columns
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        if !column_names.contains("data_json") {
+            sqlx::query("ALTER TABLE records ADD COLUMN data_json TEXT NOT NULL DEFAULT '{}'")
+                .execute(&self.pool)
+                .await
+                .map_err(|source| StorageError::Sqlx { source })?;
+        }
+        sqlx::query(
+            "UPDATE records SET data_json = metadata_json WHERE data_json = '{}' OR data_json IS NULL",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|source| StorageError::Sqlx { source })?;
+
+        if !column_names.contains("updated_at") {
+            sqlx::query("ALTER TABLE records ADD COLUMN updated_at TEXT")
+                .execute(&self.pool)
+                .await
+                .map_err(|source| StorageError::Sqlx { source })?;
+        }
+        sqlx::query("UPDATE records SET updated_at = created_at WHERE updated_at IS NULL")
+            .execute(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+
+        if !column_names.contains("content_type") {
+            sqlx::query(
+                "ALTER TABLE records ADD COLUMN content_type TEXT NOT NULL DEFAULT 'application/octet-stream'",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+        }
+
         let collection_ids = self.schemas.keys().cloned().collect::<Vec<_>>();
         for collection_id in collection_ids {
             self.ensure_collection_table(&collection_id).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn apply_cascade_cleanup(
+        &self,
+        deleted_collection: &str,
+        deleted_id: &str,
+    ) -> Result<(), StorageError> {
+        let Some(schema) = self.schemas.get(deleted_collection) else {
+            return Ok(());
+        };
+        let cascades = schema.cascade_remove_from.clone();
+
+        for cascade in cascades {
+            let (target_collection, field_path) = match cascade.rsplit_once('.') {
+                Some(parts) => parts,
+                None => continue,
+            };
+            if field_path.is_empty() {
+                continue;
+            }
+
+            let rows = sqlx::query(
+                r#"
+                SELECT id, data_json, metadata_json
+                FROM records
+                WHERE collection_id = ?1
+                "#,
+            )
+            .bind(target_collection)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|source| StorageError::Sqlx { source })?;
+
+            for row in rows {
+                let integer_id: i64 = sqlx::Row::try_get(&row, "id")
+                    .map_err(|source| StorageError::Sqlx { source })?;
+                let data_json: Option<String> = sqlx::Row::try_get(&row, "data_json")
+                    .ok()
+                    .or_else(|| sqlx::Row::try_get(&row, "metadata_json").ok());
+                let mut data: Value = data_json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok())
+                    .unwrap_or_else(|| json!({}));
+                if remove_cascade_value(&mut data, field_path, deleted_id) {
+                    let data_text = data.to_string();
+                    sqlx::query(
+                        r#"
+                        UPDATE records
+                        SET data_json = ?1,
+                            metadata_json = ?1,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?2
+                        "#,
+                    )
+                    .bind(data_text)
+                    .bind(integer_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|source| StorageError::Sqlx { source })?;
+                    self.sync_collection_table(target_collection, integer_id, &data)
+                        .await?;
+                }
+            }
         }
 
         Ok(())
@@ -689,7 +1112,21 @@ impl StorageEngine {
 
         let mut columns = vec!["id".to_string()];
         let mut values = vec![record_id];
-        for column in &schema.property_names {
+        let mut column_names = schema.property_names.clone();
+        if let Value::Object(object) = metadata {
+            for key in object.keys() {
+                if !column_names.iter().any(|column| column == key) {
+                    column_names.push(key.clone());
+                }
+                let alter = format!(
+                    "ALTER TABLE {} ADD COLUMN \"{}\" TEXT",
+                    quoted_identifier(collection_id),
+                    key.replace('"', "\"\"")
+                );
+                let _ = sqlx::query(&alter).execute(&self.pool).await;
+            }
+        }
+        for column in &column_names {
             if column == "id" {
                 continue;
             }
@@ -753,6 +1190,57 @@ impl CollectionSchema {
     }
 }
 
+fn merge_json_object(existing: &mut Map<String, Value>, update: &Map<String, Value>) {
+    for (key, update_value) in update {
+        match (existing.get_mut(key), update_value) {
+            (Some(Value::Object(existing_object)), Value::Object(update_object)) => {
+                merge_json_object(existing_object, update_object);
+            }
+            _ => {
+                existing.insert(key.clone(), update_value.clone());
+            }
+        }
+    }
+}
+
+fn remove_cascade_value(data: &mut Value, field_path: &str, deleted_id: &str) -> bool {
+    let segments = field_path
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return false;
+    }
+
+    let mut current = data;
+    for segment in &segments[..segments.len() - 1] {
+        let Value::Object(object) = current else {
+            return false;
+        };
+        let Some(next) = object.get_mut(*segment) else {
+            return false;
+        };
+        current = next;
+    }
+
+    let field = segments[segments.len() - 1];
+    match current {
+        Value::Object(object) => match object.get_mut(field) {
+            Some(Value::Array(values)) => {
+                let original_len = values.len();
+                values.retain(|value| json_value_to_text(value) != deleted_id);
+                original_len != values.len()
+            }
+            Some(value) if json_value_to_text(value) == deleted_id => {
+                object.insert(field.to_string(), Value::Null);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn table_cell_to_json(row: &sqlx::sqlite::SqliteRow, index: usize) -> Value {
     if let Ok(value) = sqlx::Row::try_get::<Option<String>, _>(row, index) {
         return value.map(Value::String).unwrap_or(Value::Null);
@@ -783,6 +1271,7 @@ fn quoted_identifier(identifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::io;
     use tempfile::tempdir;
     use tokio::io::{repeat, AsyncRead, ReadBuf};
@@ -1049,6 +1538,338 @@ mod tests {
             .delete_json_record("objects", "item-a")
             .await
             .expect("unknown delete should succeed"));
+    }
+
+    #[tokio::test]
+    async fn unknown_fields_and_cascade_cleanup_are_preserved() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "tracks".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"}
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+                "x-cascade-remove-from": [
+                    "playlists.trackIds",
+                    "playlists.featuredTrackId"
+                ]
+            }))
+            .expect("track schema should compile"),
+        );
+        schemas.insert(
+            "playlists".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "trackIds": {"type": "array"},
+                    "featuredTrackId": {"type": ["string", "null"]}
+                },
+                "required": ["name"],
+                "additionalProperties": true
+            }))
+            .expect("playlist schema should compile"),
+        );
+        let engine = StorageEngine::in_memory(schemas, tempdir.path())
+            .await
+            .expect("storage engine should initialize");
+
+        engine
+            .create_json_record(
+                "tracks",
+                json!({"id":"track-a","name":"Alpha","future":{"codec":"opus"}}),
+            )
+            .await
+            .expect("track should create");
+        engine
+            .create_json_record(
+                "playlists",
+                json!({
+                    "id":"playlist-a",
+                    "name":"Favorites",
+                    "trackIds":["track-a","track-b"],
+                    "featuredTrackId":"track-a"
+                }),
+            )
+            .await
+            .expect("playlist should create");
+
+        let updated = engine
+            .update_json_record("tracks", "track-a", json!({"name":"Beta"}))
+            .await
+            .expect("update should succeed")
+            .expect("track should exist");
+        assert_eq!(updated["future"]["codec"], "opus");
+
+        let (data_json,): (String,) =
+            sqlx::query_as("SELECT data_json FROM records WHERE collection_id = 'tracks' LIMIT 1")
+                .fetch_one(&engine.pool)
+                .await
+                .expect("data_json should exist");
+        assert!(data_json.contains("opus"));
+
+        assert!(engine
+            .delete_json_record("tracks", "track-a")
+            .await
+            .expect("track should delete"));
+        let playlist = engine
+            .get_record("playlists", "playlist-a")
+            .await
+            .expect("playlist lookup should succeed")
+            .expect("playlist should exist");
+        assert_eq!(playlist["trackIds"], json!(["track-b"]));
+        assert_eq!(playlist["featuredTrackId"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn legacy_records_table_migrates_metadata_into_data_json() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let db_path = tempdir.path().join("legacy.db");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("legacy database should open");
+
+        sqlx::query(
+            r#"
+            CREATE TABLE records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection_id TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_path TEXT,
+                bytes_written INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy records table should create");
+        sqlx::query(
+            r#"
+            INSERT INTO records (
+                collection_id, metadata_json, payload_json,
+                payload_path, bytes_written
+            )
+            VALUES (?1, ?2, ?3, NULL, 0)
+            "#,
+        )
+        .bind("objects")
+        .bind(r#"{"id":"legacy-a","name":"Legacy","future":{"codec":"flac","gain":-2}}"#)
+        .bind(r#"{"stored":false,"bytes_written":0}"#)
+        .execute(&pool)
+        .await
+        .expect("legacy record should insert");
+
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(engine_schema(false))
+                .expect("schema should compile"),
+        );
+        let engine = StorageEngine::new(pool, schemas, tempdir.path())
+            .await
+            .expect("legacy database should migrate");
+
+        let record = engine
+            .get_record("objects", "legacy-a")
+            .await
+            .expect("migrated record lookup should succeed")
+            .expect("migrated record should exist");
+        assert_eq!(record["name"], "Legacy");
+        assert_eq!(record["future"]["codec"], "flac");
+        assert_eq!(record["future"]["gain"], -2);
+
+        let (data_json, metadata_json, updated_at, content_type): (String, String, String, String) =
+            sqlx::query_as(
+                r#"
+            SELECT data_json, metadata_json, updated_at, content_type
+            FROM records
+            WHERE collection_id = 'objects'
+            "#,
+            )
+            .fetch_one(&engine.pool)
+            .await
+            .expect("migrated columns should be readable");
+        assert_eq!(data_json, metadata_json);
+        assert!(!updated_at.is_empty());
+        assert_eq!(content_type, "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn partial_put_preserves_unknown_fields_and_explicit_nulls() {
+        let (_tempdir, engine) = test_engine(false).await;
+        engine
+            .create_json_record(
+                "objects",
+                json!({
+                    "id":"partial-a",
+                    "name":"Before",
+                    "future":{
+                        "versions":[1,2,3],
+                        "enabled":true
+                    },
+                    "untouched":"preserved"
+                }),
+            )
+            .await
+            .expect("record should create");
+
+        let updated = engine
+            .update_json_record("objects", "partial-a", json!({"name":"After"}))
+            .await
+            .expect("partial update should succeed")
+            .expect("record should exist");
+        assert_eq!(updated["future"]["versions"], json!([1, 2, 3]));
+        assert_eq!(updated["future"]["enabled"], true);
+        assert_eq!(updated["untouched"], "preserved");
+
+        let null_updated = engine
+            .update_json_record("objects", "partial-a", json!({"future":{"enabled":null}}))
+            .await
+            .expect("nested null update should succeed")
+            .expect("record should exist");
+        assert_eq!(null_updated["future"]["enabled"], Value::Null);
+        assert_eq!(null_updated["future"]["versions"], json!([1, 2, 3]));
+    }
+
+    #[tokio::test]
+    async fn separate_storage_engines_share_file_database() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let db_path = tempdir.path().join(".cloud-shell/state.db");
+        std::fs::create_dir_all(db_path.parent().unwrap())
+            .expect("database directory should exist");
+
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(engine_schema(false))
+                .expect("schema should compile"),
+        );
+
+        let pool_a = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("first database pool should open");
+        let engine_a = StorageEngine::new(pool_a, schemas, tempdir.path().join("storage-a"))
+            .await
+            .expect("first storage engine should initialize");
+
+        engine_a
+            .create_json_record(
+                "objects",
+                json!({"id":"shared-a","name":"Shared","future":{"visible":true}}),
+            )
+            .await
+            .expect("record should write through first engine");
+
+        let pool_b = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("second database pool should open");
+        let mut schemas_b = HashMap::new();
+        schemas_b.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(engine_schema(false))
+                .expect("second schema should compile"),
+        );
+        let engine_b = StorageEngine::new(pool_b, schemas_b, tempdir.path().join("storage-b"))
+            .await
+            .expect("second storage engine should initialize");
+
+        let record = engine_b
+            .get_record("objects", "shared-a")
+            .await
+            .expect("second engine lookup should succeed")
+            .expect("shared record should exist");
+        assert_eq!(record["name"], "Shared");
+        assert_eq!(record["future"]["visible"], true);
+
+        let updated = engine_b
+            .update_json_record("objects", "shared-a", json!({"name":"Updated"}))
+            .await
+            .expect("second engine update should succeed")
+            .expect("shared record should exist");
+        assert_eq!(updated["future"]["visible"], true);
+
+        let visible = engine_a
+            .get_record("objects", "shared-a")
+            .await
+            .expect("first engine lookup should succeed")
+            .expect("updated shared record should exist");
+        assert_eq!(visible["name"], "Updated");
+    }
+
+    #[tokio::test]
+    async fn collection_table_rows_support_crud_without_records_rows() {
+        let (_tempdir, engine) = test_engine(false).await;
+        sqlx::query(
+            r#"
+            INSERT INTO objects (id, name, created_at)
+            VALUES (?1, ?2, CURRENT_TIMESTAMP)
+            "#,
+        )
+        .bind("seeded-a")
+        .bind("Seeded")
+        .execute(&engine.pool)
+        .await
+        .expect("seeded collection row should insert");
+        let (table_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM objects")
+            .fetch_one(&engine.pool)
+            .await
+            .expect("seeded collection table should be readable");
+        assert_eq!(table_count, 1);
+        let fallback = engine
+            .get_collection_table_record("objects", "seeded-a")
+            .await
+            .expect("fallback table lookup helper should succeed");
+        assert!(fallback.is_some());
+
+        let record = engine
+            .get_record("objects", "seeded-a")
+            .await
+            .expect("fallback lookup should succeed")
+            .expect("seeded record should exist");
+        assert_eq!(record["name"], "Seeded");
+
+        let updated = engine
+            .update_json_record("objects", "seeded-a", json!({"name":"Updated Seed"}))
+            .await
+            .expect("fallback update should succeed")
+            .expect("seeded record should exist");
+        assert_eq!(updated["name"], "Updated Seed");
+
+        assert!(engine
+            .delete_json_record("objects", "seeded-a")
+            .await
+            .expect("fallback delete should succeed"));
+        assert!(engine
+            .get_record("objects", "seeded-a")
+            .await
+            .expect("fallback lookup after delete should succeed")
+            .is_none());
     }
 
     #[tokio::test]

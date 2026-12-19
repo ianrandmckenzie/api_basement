@@ -87,6 +87,7 @@ fn main() {
             let daemon_config = config.clone();
             let daemon_config_dir = config_dir.clone();
             let daemon_state = dashboard_state.clone();
+            let daemon_storage = explorer_state.storage();
             tauri::async_runtime::spawn(async move {
                 daemon_state.update(|snapshot| {
                     snapshot.daemon_status = "running".to_string();
@@ -94,7 +95,14 @@ fn main() {
                     snapshot.explorer_status = "ready".to_string();
                 });
 
-                if let Err(error) = server::run(daemon_config, Some(daemon_config_dir.as_path()), daemon_bind).await {
+                if let Err(error) = server::run_with_storage_engine(
+                    daemon_config,
+                    Some(daemon_config_dir.as_path()),
+                    daemon_bind,
+                    daemon_storage,
+                )
+                .await
+                {
                     eprintln!("daemon failed: {error}");
                     daemon_state.update(|snapshot| {
                         snapshot.daemon_status = "failed".to_string();

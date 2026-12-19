@@ -129,7 +129,14 @@ fn create_default_workspace(config_path: &Path) -> Result<(), std::io::Error> {
         "custom_css_path": "styles/custom.css",
         "schema_paths": ["schemas/object.schema.json"],
         "custom_endpoints": [],
-        "cors_origins": ["*"],
+        "cors_origins": [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "tauri://localhost",
+            "http://tauri.localhost"
+        ],
         "tunnel": {
             "mode": "lan",
             "domain": "localhost",
@@ -200,7 +207,17 @@ mod tests {
 
         assert_eq!(config.tunnel_domain(), "localhost");
         assert_eq!(config.tunnel_subdomain(), "api-basement");
-        assert_eq!(config.cors_origins, vec!["*"]);
+        assert_eq!(
+            config.cors_origins,
+            vec![
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "tauri://localhost",
+                "http://tauri.localhost",
+            ]
+        );
         assert_eq!(config.tunnel.mode.as_deref(), Some("lan"));
 
         let config = AppConfig {

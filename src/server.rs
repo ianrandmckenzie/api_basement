@@ -68,9 +68,6 @@ pub async fn run(
     config_dir: Option<&std::path::Path>,
     bind: SocketAddr,
 ) -> Result<(), ServerError> {
-    let auth =
-        AuthManager::load_or_create(config_dir).map_err(|source| ServerError::Auth { source })?;
-
     let schemas = load_collection_schemas(&config, config_dir)?;
     let db_path = database_path(config_dir);
     if let Some(parent) = db_path.parent() {
@@ -88,6 +85,18 @@ pub async fn run(
         .map_err(|source| ServerError::SqlitePool { source })?;
 
     let storage = StorageEngine::new(pool, schemas, storage_directory(config_dir)).await?;
+
+    run_with_storage_engine(config, config_dir, bind, storage).await
+}
+
+pub async fn run_with_storage_engine(
+    config: AppConfig,
+    config_dir: Option<&std::path::Path>,
+    bind: SocketAddr,
+    storage: StorageEngine,
+) -> Result<(), ServerError> {
+    let auth =
+        AuthManager::load_or_create(config_dir).map_err(|source| ServerError::Auth { source })?;
 
     seed_demo_data(storage.pool(), &config).await?;
 
@@ -190,16 +199,16 @@ pub fn build_router(
                 .delete(media_alias_file_handler),
         )
         .route(
-            "/api/tracks/{id}/artwork",
-            get(tracks_alias_file_handler)
-                .put(tracks_alias_file_handler)
-                .delete(tracks_alias_file_handler),
-        )
-        .route(
             "/api/media/{id}/artwork",
             get(media_alias_file_handler)
                 .put(media_alias_file_handler)
                 .delete(media_alias_file_handler),
+        )
+        .route(
+            "/api/tracks/{id}/artwork",
+            get(tracks_alias_file_handler)
+                .put(tracks_alias_file_handler)
+                .delete(tracks_alias_file_handler),
         )
         .route("/sdk/client.js", get(client_sdk_handler))
         .with_state(state.clone());
@@ -268,6 +277,11 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::RANGE,
+        ])
+        .expose_headers([
+            header::ACCEPT_RANGES,
+            header::CONTENT_RANGE,
+            header::CONTENT_LENGTH,
         ]);
 
     if origins.iter().any(|origin| origin.trim() == "*") {
@@ -390,6 +404,7 @@ async fn collection_create_handler(
 
         let mut metadata = None;
         let mut payload_bytes = None;
+        let mut payload_content_type = "application/octet-stream".to_string();
 
         while let Ok(Some(field)) = multipart.next_field().await {
             match field.name() {
@@ -412,16 +427,23 @@ async fn collection_create_handler(
                             .into_response();
                     }
                 },
-                Some("file") | Some("payload") | Some("image") => match field.bytes().await {
-                    Ok(bytes) => payload_bytes = Some(bytes.to_vec()),
-                    Err(error) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({"error": format!("invalid file field: {error}")})),
-                        )
-                            .into_response();
+                Some("file") | Some("payload") | Some("image") => {
+                    if let Some(content_type) = field.headers().get(header::CONTENT_TYPE) {
+                        if let Ok(content_type) = content_type.to_str() {
+                            payload_content_type = content_type.to_string();
+                        }
                     }
-                },
+                    match field.bytes().await {
+                        Ok(bytes) => payload_bytes = Some(bytes.to_vec()),
+                        Err(error) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": format!("invalid file field: {error}")})),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -443,7 +465,12 @@ async fn collection_create_handler(
 
         return match state
             .storage
-            .store_record(&collection, metadata, VecAsyncReader::new(payload_bytes))
+            .store_record_with_content_type(
+                &collection,
+                metadata,
+                VecAsyncReader::new(payload_bytes),
+                &payload_content_type,
+            )
             .await
         {
             Ok(record) => (
@@ -596,11 +623,7 @@ async fn collection_file_handler(
 
     match *request.method() {
         Method::GET => {
-            let found = match state
-                .storage
-                .get_record_with_payload(&collection, &id)
-                .await
-            {
+            let found = match state.storage.get_record_file(&collection, &id).await {
                 Ok(found) => found,
                 Err(error) => {
                     return (
@@ -610,7 +633,7 @@ async fn collection_file_handler(
                         .into_response();
                 }
             };
-            let Some((_, _, Some(path), bytes_written)) = found else {
+            let Some((_, _, Some(path), bytes_written, content_type)) = found else {
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({"error": "file not found"})),
@@ -641,11 +664,21 @@ async fn collection_file_handler(
                 );
                 headers.insert(
                     header::CONTENT_TYPE,
-                    "application/octet-stream"
-                        .parse()
-                        .expect("static content type"),
+                    content_type.parse().expect("static content type"),
                 );
                 headers.insert(header::CONTENT_LENGTH, "0".parse().expect("length header"));
+                if range.is_some() {
+                    headers.insert(
+                        header::CONTENT_RANGE,
+                        "bytes */0".parse().expect("range header"),
+                    );
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        headers,
+                        axum::body::Body::empty(),
+                    )
+                        .into_response();
+                }
                 return (StatusCode::OK, headers, axum::body::Body::empty()).into_response();
             }
             let (start, end, status) = match parse_range(range, bytes_written as u64) {
@@ -675,9 +708,7 @@ async fn collection_file_handler(
             );
             headers.insert(
                 header::CONTENT_TYPE,
-                "application/octet-stream"
-                    .parse()
-                    .expect("static content type"),
+                content_type.parse().expect("static content type"),
             );
             headers.insert(
                 header::CONTENT_LENGTH,
@@ -695,6 +726,12 @@ async fn collection_file_handler(
             (status, headers, axum::body::Body::from_stream(stream)).into_response()
         }
         Method::PUT => {
+            let content_type = request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
             let body = match axum::body::to_bytes(request.into_body(), 1024 * 1024 * 1024).await {
                 Ok(body) => body,
                 Err(error) => {
@@ -705,7 +742,11 @@ async fn collection_file_handler(
                         .into_response();
                 }
             };
-            match state.storage.replace_payload(&collection, &id, &body).await {
+            match state
+                .storage
+                .replace_payload_with_content_type(&collection, &id, &body, &content_type)
+                .await
+            {
                 Ok(Some((bytes_written, path))) => (
                     StatusCode::OK,
                     Json(json!({
@@ -869,10 +910,15 @@ fn parse_range(
     };
 
     if length == 0 {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_RANGE,
+            "bytes */0".parse().expect("range header"),
+        );
         return Err(Some(
             (
                 StatusCode::RANGE_NOT_SATISFIABLE,
-                HeaderMap::new(),
+                headers,
                 Json(json!({"error": "range not satisfiable"})),
             )
                 .into_response(),
@@ -1243,7 +1289,7 @@ mod tests {
         };
 
         file_storage
-            .replace_payload("objects", &id, b"0123456789")
+            .replace_payload_with_content_type("objects", &id, b"0123456789", "audio/mpeg")
             .await
             .expect("payload should be replaced")
             .expect("record should exist");
@@ -1269,8 +1315,15 @@ mod tests {
             range_response.headers()[header::CONTENT_RANGE],
             "bytes 2-5/10"
         );
+        assert_eq!(range_response.headers()[header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(range_response.headers()[header::ACCEPT_RANGES], "bytes");
 
         for (range, expected_status, expected_content_range) in [
+            (
+                "bytes=0-0",
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-0/10"),
+            ),
             (
                 "bytes=2-",
                 StatusCode::PARTIAL_CONTENT,
@@ -1322,13 +1375,14 @@ mod tests {
                         axum::http::header::AUTHORIZATION,
                         format!("Bearer {bearer}"),
                     )
+                    .header(header::RANGE, "bytes=0-0")
                     .body(Body::empty())
                     .expect("request should build"),
             )
             .await
             .expect("request should succeed");
-        assert_eq!(empty_response.status(), StatusCode::OK);
-        assert_eq!(empty_response.headers()[header::CONTENT_LENGTH], "0");
+        assert_eq!(empty_response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(empty_response.headers()[header::CONTENT_RANGE], "bytes */0");
 
         file_storage
             .replace_payload("objects", &id, b"0123456789")
@@ -1346,12 +1400,36 @@ mod tests {
                         axum::http::header::AUTHORIZATION,
                         format!("Bearer {bearer}"),
                     )
+                    .header(header::CONTENT_TYPE, "video/mp4")
                     .body(Body::from("abcdefghij"))
                     .expect("request should build"),
             )
             .await
             .expect("request should succeed");
         assert_eq!(replace_payload.status(), StatusCode::OK);
+
+        let replaced_file = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/objects/{id}/file"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {bearer}"),
+                    )
+                    .header(header::RANGE, "bytes=1-3")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(replaced_file.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(replaced_file.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(
+            replaced_file.headers()[header::CONTENT_RANGE],
+            "bytes 1-3/10"
+        );
 
         let unknown_payload_put = router
             .clone()
@@ -1564,6 +1642,8 @@ mod tests {
     fn parse_range_covers_closed_open_suffix_empty_and_invalid_ranges() {
         assert!(matches!(parse_range(None, 10), Err(None)));
         assert!(matches!(parse_range(None, 0), Ok((0, 0))));
+        assert!(matches!(parse_range(Some("bytes=0-0"), 10), Ok((0, 0))));
+        assert!(matches!(parse_range(Some("bytes=-1"), 10), Ok((9, 9))));
         assert!(matches!(parse_range(Some("bytes=2-5"), 10), Ok((2, 5))));
         assert!(matches!(parse_range(Some("bytes=5-"), 10), Ok((5, 9))));
         assert!(matches!(parse_range(Some("bytes=-3"), 10), Ok((7, 9))));
@@ -1724,7 +1804,7 @@ mod tests {
             )
             .await
             .expect("request should succeed");
-        assert_eq!(extra_field.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(extra_field.status(), StatusCode::CREATED);
 
         let create = router
             .clone()
@@ -1883,7 +1963,7 @@ mod tests {
         let router = build_router(&config, storage, auth.clone()).expect("router should build");
         let bearer = bearer_for(&auth, &config);
 
-        let multipart_success = "--test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"name\":\"Track\"}\r\n--test\r\nContent-Disposition: form-data; name=\"payload\"; filename=\"track.bin\"\r\nContent-Type: application/octet-stream\r\n\r\npayload-data\r\n--test--\r\n";
+        let multipart_success = "--test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"name\":\"Track\"}\r\n--test\r\nContent-Disposition: form-data; name=\"payload\"; filename=\"track.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\npayload-data\r\n--test--\r\n";
         let response = router
             .clone()
             .oneshot(
@@ -1898,6 +1978,29 @@ mod tests {
             .await
             .expect("request should succeed");
         assert_eq!(response.status(), StatusCode::CREATED);
+        let multipart_body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("multipart response body should be readable");
+        let multipart_created: Value =
+            serde_json::from_slice(&multipart_body).expect("multipart response should be JSON");
+        let multipart_id = multipart_created["id"].to_string();
+        let multipart_file = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/tracks/{}/file",
+                        multipart_id.trim_matches('"')
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(multipart_file.status(), StatusCode::OK);
+        assert_eq!(multipart_file.headers()[header::CONTENT_TYPE], "audio/mpeg");
 
         let missing_metadata = router
             .clone()
