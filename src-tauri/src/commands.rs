@@ -68,6 +68,18 @@ pub fn settings_snapshot(state: State<'_, SettingsState>) -> SettingsSnapshot {
 }
 
 #[tauri::command]
+pub async fn settings_pick_storage_directory() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Choose storage directory")
+            .pick_folder()
+            .map(|path| path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn settings_complete_onboarding(
     state: State<'_, SettingsState>,
     name: String,

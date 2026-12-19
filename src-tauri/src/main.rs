@@ -205,6 +205,7 @@ fn main() {
             commands::settings_export_workspace_snapshot,
             commands::settings_restore_workspace_snapshot,
             commands::settings_complete_onboarding,
+            commands::settings_pick_storage_directory,
             commands::auth_pairing_snapshot,
             commands::auth_reissue_pairing_token,
             commands::auth_issue_app_token,
