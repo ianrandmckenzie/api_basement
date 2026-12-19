@@ -8,6 +8,7 @@ use crate::state::{DashboardSnapshot, DashboardState, SettingsSnapshot, Settings
 use api_basement::workspace;
 use api_basement::app_packs;
 use api_basement::auth::AuthManager;
+use api_basement::auth::AppToken;
 use api_basement::config::AppConfig;
 use serde::Serialize;
 
@@ -16,6 +17,9 @@ pub struct PairingSnapshot {
     pub status: String,
     pub secret_path: String,
     pub setup_token: String,
+    pub qr_svg: String,
+    pub server_url: String,
+    pub app_tokens: Vec<AppToken>,
 }
 
 #[tauri::command]
@@ -61,6 +65,90 @@ pub async fn data_explorer_delete_record(
 #[tauri::command]
 pub fn settings_snapshot(state: State<'_, SettingsState>) -> SettingsSnapshot {
     state.snapshot()
+}
+
+#[tauri::command]
+pub async fn settings_complete_onboarding(
+    state: State<'_, SettingsState>,
+    name: String,
+    primary_color: String,
+    storage_dir: String,
+    pack_ids: Vec<String>,
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    if storage_dir.trim().is_empty() {
+        return Err("Storage directory cannot be empty".to_string());
+    }
+
+    let root = state.project_root();
+    let config_path = root.join("cloud.config.json");
+    let mut config_value = if config_path.exists() {
+        let contents = std::fs::read_to_string(&config_path).map_err(|error| error.to_string())?;
+        serde_json::from_str::<serde_json::Value>(&contents).map_err(|error| error.to_string())?
+    } else {
+        serde_json::json!({
+            "branding": {"name":"api_basement","primary_color":"#0ea5e9","logo_path":"assets/logo.svg"},
+            "custom_css_path":"styles/custom.css",
+            "schema_paths":[],
+            "custom_endpoints":[],
+            "app_packs":[],
+            "compatibility_routes":[],
+            "cors_origins":[
+                "http://localhost:3000","http://127.0.0.1:3000",
+                "http://localhost:5173","http://127.0.0.1:5173",
+                "tauri://localhost","http://tauri.localhost"
+            ],
+            "tunnel":{"mode":"lan"}
+        })
+    };
+
+    if let serde_json::Value::Object(map) = &mut config_value {
+        map.insert(
+            "branding".to_string(),
+            serde_json::json!({
+                "name": name,
+                "primary_color": primary_color,
+                "logo_path": "assets/logo.svg"
+            }),
+        );
+        map.insert(
+            "storage_dir".to_string(),
+            serde_json::Value::String(storage_dir.trim().to_string()),
+        );
+    }
+
+    let storage_path = if Path::new(storage_dir.trim()).is_absolute() {
+        PathBuf::from(storage_dir.trim())
+    } else {
+        root.join(storage_dir.trim())
+    };
+    std::fs::create_dir_all(&storage_path).map_err(|error| error.to_string())?;
+
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&config_value).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+
+    for pack_id in pack_ids {
+        let _ = install_app_pack(root, &pack_id)?;
+    }
+
+    refresh_schema_paths_from_cloud_config(&state)?;
+
+    let marker_dir = root.join(".cloud-shell");
+    std::fs::create_dir_all(&marker_dir).map_err(|error| error.to_string())?;
+    std::fs::write(
+        marker_dir.join("onboarding.json"),
+        serde_json::json!({"completed":true}).to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+
+    state.complete_onboarding();
+    Ok(())
 }
 
 #[tauri::command]
@@ -384,11 +472,15 @@ pub async fn auth_pairing_snapshot(
     state: State<'_, SettingsState>,
 ) -> Result<PairingSnapshot, String> {
     let (config, auth_manager) = load_app_config_and_auth(state.project_root())?;
+    let setup_token = auth_manager.sign_setup_token(&config);
 
     Ok(PairingSnapshot {
         status: "Pairing secret ready".to_string(),
         secret_path: auth_manager.secret_path().to_string_lossy().to_string(),
-        setup_token: auth_manager.sign_setup_token(&config),
+        qr_svg: auth_manager.setup_qr_svg(&setup_token),
+        server_url: pairing_server_url(&config),
+        setup_token,
+        app_tokens: auth_manager.list_app_tokens().map_err(|error| error.to_string())?,
     })
 }
 
@@ -398,12 +490,70 @@ pub async fn auth_reissue_pairing_token(
 ) -> Result<PairingSnapshot, String> {
     let (config, mut auth_manager) = load_app_config_and_auth(state.project_root())?;
     auth_manager.rotate_secret().map_err(|error| error.to_string())?;
+    let setup_token = auth_manager.sign_setup_token(&config);
 
     Ok(PairingSnapshot {
         status: "Pairing secret rotated; old tokens are invalidated".to_string(),
         secret_path: auth_manager.secret_path().to_string_lossy().to_string(),
-        setup_token: auth_manager.sign_setup_token(&config),
+        qr_svg: auth_manager.setup_qr_svg(&setup_token),
+        server_url: pairing_server_url(&config),
+        setup_token,
+        app_tokens: auth_manager.list_app_tokens().map_err(|error| error.to_string())?,
     })
+}
+
+#[tauri::command]
+pub async fn auth_issue_app_token(
+    state: State<'_, SettingsState>,
+    name: String,
+) -> Result<PairingSnapshot, String> {
+    let (config, auth_manager) = load_app_config_and_auth(state.project_root())?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("App name cannot be empty".to_string());
+    }
+    let (setup_token, _) = auth_manager
+        .issue_app_token(name, &config)
+        .map_err(|error| error.to_string())?;
+
+    Ok(PairingSnapshot {
+        status: format!("Issued token for {name}"),
+        secret_path: auth_manager.secret_path().to_string_lossy().to_string(),
+        qr_svg: auth_manager.setup_qr_svg(&setup_token),
+        server_url: pairing_server_url(&config),
+        setup_token,
+        app_tokens: auth_manager.list_app_tokens().map_err(|error| error.to_string())?,
+    })
+}
+
+#[tauri::command]
+pub async fn auth_revoke_app_token(
+    state: State<'_, SettingsState>,
+    token_id: String,
+) -> Result<PairingSnapshot, String> {
+    let (config, auth_manager) = load_app_config_and_auth(state.project_root())?;
+    auth_manager
+        .revoke_app_token(&token_id)
+        .map_err(|error| error.to_string())?;
+    let setup_token = auth_manager.sign_setup_token(&config);
+
+    Ok(PairingSnapshot {
+        status: "App token revoked".to_string(),
+        secret_path: auth_manager.secret_path().to_string_lossy().to_string(),
+        qr_svg: auth_manager.setup_qr_svg(&setup_token),
+        server_url: pairing_server_url(&config),
+        setup_token,
+        app_tokens: auth_manager.list_app_tokens().map_err(|error| error.to_string())?,
+    })
+}
+
+fn pairing_server_url(config: &AppConfig) -> String {
+    let domain = config.tunnel_domain();
+    let subdomain = config.tunnel_subdomain();
+    if domain != "localhost" && domain != "cloud-shell.dev" && domain != "your-domain.com" {
+        return format!("https://{subdomain}.{domain}");
+    }
+    "http://localhost:3000".to_string()
 }
 
 fn resolve_relative_path(root: &Path, relative_path: &str) -> Result<PathBuf, String> {

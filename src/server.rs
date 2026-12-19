@@ -85,7 +85,7 @@ pub async fn run(
         .await
         .map_err(|source| ServerError::SqlitePool { source })?;
 
-    let storage = StorageEngine::new(pool, schemas, storage_directory(config_dir)).await?;
+    let storage = StorageEngine::new(pool, schemas, storage_directory(&config, config_dir)).await?;
 
     run_with_storage_engine(config, config_dir, bind, storage).await
 }
@@ -1068,7 +1068,13 @@ fn load_collection_schemas(
     Ok(schemas)
 }
 
-fn storage_directory(config_dir: Option<&Path>) -> PathBuf {
+fn storage_directory(config: &AppConfig, config_dir: Option<&Path>) -> PathBuf {
+    if let Some(storage_dir) = &config.storage_dir {
+        if storage_dir.is_absolute() {
+            return storage_dir.clone();
+        }
+        return resolve_config_path(config_dir, storage_dir);
+    }
     resolve_config_path(config_dir, Path::new(".cloud-shell/storage"))
 }
 
@@ -1170,6 +1176,7 @@ mod tests {
             },
             custom_css_path: "styles/custom.css".into(),
             schema_paths: vec!["schemas/objects.schema.json".into()],
+            storage_dir: None,
             custom_endpoints: vec![],
             cors_origins: vec!["http://localhost:5173".to_string()],
             tunnel: Default::default(),
@@ -1496,6 +1503,7 @@ mod tests {
             },
             custom_css_path: "styles/custom.css".into(),
             schema_paths: vec!["schemas/tracks.schema.json".into()],
+            storage_dir: None,
             custom_endpoints: vec![CustomEndpoint {
                 method: "GET".to_string(),
                 path: "/api/v1/tracks/recent".to_string(),
@@ -1578,6 +1586,7 @@ mod tests {
             },
             custom_css_path: "styles/custom.css".into(),
             schema_paths: vec!["schemas/objects.schema.json".into()],
+            storage_dir: None,
             custom_endpoints,
             cors_origins,
             tunnel: Default::default(),

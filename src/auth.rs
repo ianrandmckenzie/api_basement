@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
+use qrcode::render::svg;
+use qrcode::QrCode;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +42,14 @@ pub enum AuthError {
 pub struct AuthManager {
     secret: Vec<u8>,
     secret_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AppToken {
+    pub id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub revoked: bool,
 }
 
 impl AuthManager {
@@ -97,6 +108,99 @@ impl AuthManager {
         format!("cloud-shell://pair?token={jwt}")
     }
 
+    pub fn issue_app_token(
+        &self,
+        name: &str,
+        config: &AppConfig,
+    ) -> Result<(String, AppToken), AuthError> {
+        let mut id_bytes = [0_u8; 16];
+        rand::thread_rng().fill_bytes(&mut id_bytes);
+        let id = URL_SAFE_NO_PAD.encode(id_bytes);
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let expires_at = created_at.saturating_add(60 * 60 * 24 * 365);
+        let payload = json!({
+            "name": config.branding.name,
+            "primary_color": config.branding.primary_color,
+            "app_name": name,
+            "token_id": id,
+            "exp": expires_at,
+            "setup_secret": URL_SAFE_NO_PAD.encode(&self.secret),
+        });
+        let jwt = self.sign_jwt(payload.to_string().as_bytes());
+        let record = AppToken {
+            id: id.clone(),
+            name: name.to_string(),
+            created_at,
+            revoked: false,
+        };
+        self.save_app_token(record.clone())?;
+        Ok((format!("cloud-shell://pair?token={jwt}"), record))
+    }
+
+    pub fn list_app_tokens(&self) -> Result<Vec<AppToken>, AuthError> {
+        let path = self.app_tokens_path();
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(AuthError::ReadSecret { path, source }),
+        };
+        serde_json::from_str::<Vec<AppToken>>(&contents).map_err(|_| AuthError::InvalidToken)
+    }
+
+    pub fn revoke_app_token(&self, id: &str) -> Result<bool, AuthError> {
+        let mut tokens = self.list_app_tokens()?;
+        let mut changed = false;
+        for token in &mut tokens {
+            if token.id == id && !token.revoked {
+                token.revoked = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_app_tokens(&tokens)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn setup_qr_svg(&self, setup_token: &str) -> String {
+        QrCode::new(setup_token)
+            .map(|code| {
+                code.render::<svg::Color>()
+                    .min_dimensions(220, 220)
+                    .max_dimensions(220, 220)
+                    .build()
+            })
+            .unwrap_or_else(|_| String::new())
+    }
+
+    fn app_tokens_path(&self) -> PathBuf {
+        self.secret_path.with_file_name("app-tokens.json")
+    }
+
+    fn save_app_token(&self, token: AppToken) -> Result<(), AuthError> {
+        let mut tokens = self.list_app_tokens()?;
+        tokens.push(token);
+        self.write_app_tokens(&tokens)
+    }
+
+    fn write_app_tokens(&self, tokens: &[AppToken]) -> Result<(), AuthError> {
+        let path = self.app_tokens_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| AuthError::WriteSecret {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        let contents = serde_json::to_vec_pretty(tokens).map_err(|_| AuthError::InvalidToken)?;
+        fs::write(path, contents).map_err(|source| AuthError::WriteSecret {
+            path: self.app_tokens_path(),
+            source,
+        })
+    }
+
     pub fn rotate_secret(&mut self) -> Result<(), AuthError> {
         let mut bytes = vec![0_u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
@@ -145,6 +249,15 @@ impl AuthManager {
                         .as_secs();
                     if exp <= now {
                         return Err(AuthError::ExpiredToken);
+                    }
+                }
+                if let Some(token_id) = payload_json.get("token_id").and_then(Value::as_str) {
+                    let tokens = self.list_app_tokens().unwrap_or_default();
+                    let active = tokens
+                        .iter()
+                        .any(|token| token.id == token_id && !token.revoked);
+                    if !active {
+                        return Err(AuthError::InvalidToken);
                     }
                 }
             }
@@ -202,6 +315,7 @@ mod tests {
             },
             custom_css_path: "styles/custom.css".into(),
             schema_paths: vec![],
+            storage_dir: None,
             custom_endpoints: vec![CustomEndpoint {
                 method: "GET".to_string(),
                 path: "/api/v1/items".to_string(),
@@ -250,6 +364,43 @@ mod tests {
         assert!(matches!(
             manager.verify_bearer(&format!("Bearer {expired}")),
             Err(AuthError::ExpiredToken)
+        ));
+    }
+
+    #[test]
+    fn named_app_tokens_can_be_verified_and_revoked() {
+        let tempdir = tempfile::tempdir().expect("tempdir should create");
+        let config = AppConfig {
+            branding: Branding {
+                name: "api_basement".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: vec![],
+            storage_dir: None,
+            custom_endpoints: vec![],
+            cors_origins: vec![],
+            tunnel: TunnelSettings::default(),
+            app_packs: vec![],
+            compatibility_routes: vec![],
+        };
+        let manager = AuthManager::load_or_create(Some(tempdir.path()))
+            .expect("auth manager should initialize");
+        let (setup_token, record) = manager
+            .issue_app_token("Ian's Phone - LocalListener", &config)
+            .expect("named app token should issue");
+        let jwt = setup_token
+            .split_once("token=")
+            .map(|(_, token)| token)
+            .expect("setup token should contain jwt");
+
+        assert!(manager.verify_bearer(&format!("Bearer {jwt}")).is_ok());
+        assert_eq!(manager.list_app_tokens().unwrap().len(), 1);
+        assert!(manager.revoke_app_token(&record.id).unwrap());
+        assert!(matches!(
+            manager.verify_bearer(&format!("Bearer {jwt}")),
+            Err(AuthError::InvalidToken)
         ));
     }
 

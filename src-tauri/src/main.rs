@@ -29,6 +29,11 @@ const TRAY_ICON_RGBA: [u8; 16] = [
 fn main() {
     let daemon_bind = reserve_local_port();
     let app_config_path = desktop_config_path();
+    let onboarding_marker = app_config_path
+        .parent()
+        .map(|parent| parent.join(".cloud-shell/onboarding.json"))
+        .unwrap_or_else(|| PathBuf::from(".cloud-shell/onboarding.json"));
+    let onboarding_required = !app_config_path.exists() && !onboarding_marker.exists();
     let config = AppConfig::load(&app_config_path)
         .unwrap_or_else(|error| panic!("cloud.config.json should be usable for the desktop shell: {error}"));
     let config_dir = app_config_path
@@ -46,7 +51,7 @@ fn main() {
         custom_css,
     );
 
-    let settings_state = SettingsState::new(config_dir.clone(), &config);
+    let settings_state = SettingsState::new(config_dir.clone(), &config, onboarding_required);
 
     let explorer_state = tauri::async_runtime::block_on(ExplorerState::initialize(
         config.clone(),
@@ -199,8 +204,11 @@ fn main() {
             commands::settings_restore_schema_version,
             commands::settings_export_workspace_snapshot,
             commands::settings_restore_workspace_snapshot,
+            commands::settings_complete_onboarding,
             commands::auth_pairing_snapshot,
             commands::auth_reissue_pairing_token,
+            commands::auth_issue_app_token,
+            commands::auth_revoke_app_token,
         ])
         .run(tauri::generate_context!())
         .expect("error while running api_basement Desktop");

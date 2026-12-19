@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub custom_css_path: PathBuf,
     pub schema_paths: Vec<PathBuf>,
     #[serde(default)]
+    pub storage_dir: Option<PathBuf>,
+    #[serde(default)]
     pub custom_endpoints: Vec<CustomEndpoint>,
     #[serde(default)]
     pub tunnel: TunnelSettings,
@@ -138,6 +140,7 @@ fn create_default_workspace(config_path: &Path) -> Result<(), std::io::Error> {
         },
         "custom_css_path": "styles/custom.css",
         "schema_paths": ["schemas/object.schema.json"],
+        "storage_dir": ".cloud-shell/storage",
         "custom_endpoints": [],
         "app_packs": [],
         "compatibility_routes": [],
@@ -231,6 +234,10 @@ mod tests {
             ]
         );
         assert_eq!(config.tunnel.mode.as_deref(), Some("lan"));
+        assert_eq!(
+            config.storage_dir.as_deref(),
+            Some(std::path::Path::new(".cloud-shell/storage"))
+        );
 
         let config = AppConfig {
             tunnel: Default::default(),

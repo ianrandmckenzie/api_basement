@@ -535,6 +535,7 @@ mod tests {
             },
             custom_css_path: "styles/custom.css".into(),
             schema_paths: vec![],
+            storage_dir: None,
             custom_endpoints: vec![CustomEndpoint {
                 method: "GET".to_string(),
                 path: "/api/v1/items".to_string(),

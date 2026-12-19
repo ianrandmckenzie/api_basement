@@ -5,6 +5,7 @@
     "logo_path": "assets/logo.svg"
   },
   "custom_css_path": "styles/custom.css",
+  "storage_dir": ".cloud-shell/storage",
   "schema_paths": [
     "schemas/users.schema.json",
     "schemas/artists.schema.json",

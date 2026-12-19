@@ -81,6 +81,7 @@ pub struct SettingsSnapshot {
     pub custom_css_path: String,
     pub cloud_config_path: String,
     pub schema_paths: Vec<String>,
+    pub onboarding_required: bool,
 }
 
 #[derive(Clone)]
@@ -90,7 +91,7 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
-    pub fn new(project_root: PathBuf, config: &AppConfig) -> Self {
+    pub fn new(project_root: PathBuf, config: &AppConfig, onboarding_required: bool) -> Self {
         let snapshot = SettingsSnapshot {
             enabled: environment_is_development(&project_root),
             custom_css_path: config.custom_css_path.to_string_lossy().to_string(),
@@ -100,6 +101,7 @@ impl SettingsState {
                 .iter()
                 .map(|path| path.to_string_lossy().to_string())
                 .collect(),
+            onboarding_required,
         };
 
         Self {
@@ -122,6 +124,11 @@ impl SettingsState {
     pub fn update_schema_paths(&self, schema_paths: Vec<String>) {
         let mut guard = self.snapshot.lock().expect("settings state should lock");
         guard.schema_paths = schema_paths;
+    }
+
+    pub fn complete_onboarding(&self) {
+        let mut guard = self.snapshot.lock().expect("settings state should lock");
+        guard.onboarding_required = false;
     }
 }
 
