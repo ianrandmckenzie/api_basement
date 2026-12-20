@@ -308,7 +308,58 @@ fn io_error(error: impl std::error::Error + Send + Sync + 'static) -> std::io::E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api_basement::config::{Branding, TunnelSettings};
+    use serde_json::json;
     use tempfile::tempdir;
+    use tokio::io::empty;
+
+    fn config(schema_paths: Vec<PathBuf>) -> AppConfig {
+        AppConfig {
+            branding: Branding {
+                name: "Test".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths,
+            storage_dir: None,
+            custom_endpoints: Vec::new(),
+            tunnel: TunnelSettings::default(),
+            cors_origins: Vec::new(),
+            app_packs: Vec::new(),
+            compatibility_routes: Vec::new(),
+        }
+    }
+
+    fn write_schema(root: &Path, name: &str, schema: serde_json::Value) -> PathBuf {
+        let schemas = root.join("schemas");
+        std::fs::create_dir_all(&schemas).unwrap();
+        let path = schemas.join(format!("{name}.schema.json"));
+        std::fs::write(&path, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+        path
+    }
+
+    fn item_schema(title: &str, file_upload: bool) -> serde_json::Value {
+        json!({
+            "title": title,
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "details": {"type": "string"}
+            },
+            "required": ["name"],
+            "additionalProperties": false,
+            "x-file-upload": file_upload
+        })
+    }
+
+    fn values(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
 
     #[tokio::test]
     async fn reload_collection_adds_generated_table_and_selects_it() {
@@ -350,5 +401,375 @@ mod tests {
             .unwrap();
         let reloaded = explorer.snapshot().await;
         assert_eq!(reloaded.active_table, "generated");
+    }
+
+    #[tokio::test]
+    async fn initialize_loads_relative_and_absolute_schemas() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path();
+        let relative = write_schema(root, "notes", item_schema("Notes", false));
+        let absolute = write_schema(root, "tasks", item_schema("Tasks", true));
+        assert_eq!(relative, root.join("schemas/notes.schema.json"));
+
+        let explorer = ExplorerState::initialize(
+            config(vec![
+                PathBuf::from("schemas/notes.schema.json"),
+                absolute,
+            ]),
+            root.to_path_buf(),
+        )
+        .await
+        .unwrap();
+        let snapshot = explorer.snapshot().await;
+
+        assert_eq!(snapshot.active_table, "notes");
+        assert_eq!(snapshot.tables.len(), 2);
+        assert_eq!(snapshot.tables[0].title, "Notes");
+        assert_eq!(
+            snapshot.tables[0].columns,
+            vec!["details", "id", "name"]
+        );
+        assert_eq!(snapshot.tables[1].schema_name, "tasks");
+        assert!(root.join(".cloud-shell/state.db").exists());
+    }
+
+    #[tokio::test]
+    async fn initialize_supports_an_empty_workspace() {
+        let tempdir = tempdir().unwrap();
+        let explorer = ExplorerState::initialize(config(Vec::new()), tempdir.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let snapshot = explorer.snapshot().await;
+        assert_eq!(snapshot.active_table, "objects");
+        assert!(snapshot.tables.is_empty());
+        assert!(tempdir.path().join(".cloud-shell/state.db").exists());
+    }
+
+    #[tokio::test]
+    async fn initialize_reports_missing_schema_files() {
+        let tempdir = tempdir().unwrap();
+        let error = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/missing.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .err()
+        .expect("missing schema should fail");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn initialize_reports_invalid_json_and_invalid_schemas() {
+        let tempdir = tempdir().unwrap();
+        std::fs::create_dir_all(tempdir.path().join("schemas")).unwrap();
+        let invalid_json = tempdir.path().join("schemas/broken.schema.json");
+        std::fs::write(&invalid_json, "{not json").unwrap();
+
+        let error = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/broken.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .err()
+        .expect("invalid JSON should fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        write_schema(tempdir.path(), "invalid", json!({"type": 12}));
+        let error = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/invalid.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .err()
+        .expect("invalid JSON Schema should fail");
+        assert!(error.to_string().contains("failed to compile schema"));
+    }
+
+    #[tokio::test]
+    async fn explorer_creates_updates_and_deletes_records() {
+        let tempdir = tempdir().unwrap();
+        write_schema(tempdir.path(), "items", item_schema("Items", false));
+        let explorer = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/items.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        explorer
+            .create_record(
+                "items",
+                &values(&[("id", "  "), ("name", "First"), ("details", "Initial")]),
+            )
+            .await
+            .unwrap();
+        let snapshot = explorer.snapshot().await;
+        let id = snapshot.tables[0].rows[0].values["id"].clone();
+        assert!(!id.is_empty());
+        assert_eq!(snapshot.tables[0].rows[0].values["name"], "First");
+
+        explorer
+            .update_record(
+                "items",
+                &id,
+                &values(&[("id", ""), ("name", "Updated"), ("future", "visible")]),
+            )
+            .await
+            .unwrap();
+        let updated = explorer.snapshot().await;
+        assert_eq!(updated.tables[0].rows[0].values["id"], id);
+        assert_eq!(updated.tables[0].rows[0].values["name"], "Updated");
+        assert_eq!(updated.tables[0].rows[0].values["details"], "Initial");
+        assert_eq!(updated.tables[0].rows[0].values["future"], "visible");
+        assert!(updated.tables[0].columns.contains(&"future".to_string()));
+
+        explorer.delete_record("items", &id).await.unwrap();
+        assert!(explorer.snapshot().await.tables[0].rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn crud_rejects_unknown_tables_records_and_invalid_metadata() {
+        let tempdir = tempdir().unwrap();
+        write_schema(tempdir.path(), "items", item_schema("Items", false));
+        let explorer = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/items.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        let create_error = explorer
+            .create_record("missing", &values(&[("name", "Unknown")]))
+            .await
+            .unwrap_err();
+        assert!(create_error.contains("schema for collection 'missing'"));
+        assert!(explorer
+            .create_record("items", &values(&[("details", "Missing name")]))
+            .await
+            .unwrap_err()
+            .contains("metadata failed validation"));
+
+        let update_error = explorer
+            .update_record("items", "not-there", &values(&[("name", "Missing")]))
+            .await
+            .unwrap_err();
+        assert_eq!(update_error, "record not found");
+        let delete_error = explorer
+            .delete_record("items", "not-there")
+            .await
+            .unwrap_err();
+        assert_eq!(delete_error, "record not found");
+        assert!(explorer
+            .update_record("missing", "anything", &values(&[("name", "Unknown")]))
+            .await
+            .is_err());
+        assert!(explorer.delete_record("missing", "anything").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reload_collection_refreshes_existing_table_and_preserves_rows() {
+        let tempdir = tempdir().unwrap();
+        write_schema(tempdir.path(), "items", item_schema("Old Items", false));
+        let explorer = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/items.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        explorer
+            .create_record("items", &values(&[("name", "Persisted")]))
+            .await
+            .unwrap();
+
+        write_schema(
+            tempdir.path(),
+            "items",
+            json!({
+                "title": "New Items",
+                "type": "object",
+                "properties": {
+                    "id": {"type":"string"},
+                    "name": {"type":"string"},
+                    "category": {"type":"string"}
+                },
+                "required": ["name"],
+                "additionalProperties": true
+            }),
+        );
+        explorer
+            .reload_collection(tempdir.path(), "schemas/items.schema.json")
+            .await
+            .unwrap();
+
+        let snapshot = explorer.snapshot().await;
+        assert_eq!(snapshot.tables.len(), 1);
+        assert_eq!(snapshot.tables[0].title, "New Items");
+        assert_eq!(
+            snapshot.tables[0].columns,
+            vec!["category", "id", "name"]
+        );
+        assert_eq!(snapshot.tables[0].rows[0].values["name"], "Persisted");
+        assert_eq!(snapshot.active_table, "items");
+    }
+
+    #[tokio::test]
+    async fn reload_reports_missing_invalid_and_unusable_schemas() {
+        let tempdir = tempdir().unwrap();
+        let explorer =
+            ExplorerState::initialize(config(Vec::new()), tempdir.path().to_path_buf())
+                .await
+                .unwrap();
+
+        assert!(explorer
+            .reload_collection(tempdir.path(), "schemas/missing.schema.json")
+            .await
+            .unwrap_err()
+            .contains("No such file"));
+
+        std::fs::create_dir_all(tempdir.path().join("schemas")).unwrap();
+        std::fs::write(
+            tempdir.path().join("schemas/broken.schema.json"),
+            "{not json",
+        )
+        .unwrap();
+        assert!(explorer
+            .reload_collection(tempdir.path(), "schemas/broken.schema.json")
+            .await
+            .is_err());
+
+        write_schema(tempdir.path(), "invalid", json!({"type": 12}));
+        assert!(explorer
+            .reload_collection(tempdir.path(), "schemas/invalid.schema.json")
+            .await
+            .unwrap_err()
+            .contains("failed to compile schema"));
+    }
+
+    #[tokio::test]
+    async fn snapshots_include_generated_unknown_field_columns() {
+        let tempdir = tempdir().unwrap();
+        write_schema(tempdir.path(), "items", item_schema("Items", false));
+        let explorer = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/items.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        explorer
+            .storage
+            .create_json_record(
+                "items",
+                json!({"name":"Extended","experimental":{"enabled":true},"score":4}),
+            )
+            .await
+            .unwrap();
+
+        let snapshot = explorer.snapshot().await;
+        let table = &snapshot.tables[0];
+        assert!(table.columns.contains(&"experimental".to_string()));
+        assert!(table.columns.contains(&"score".to_string()));
+        assert_eq!(
+            table.rows[0].values["experimental"],
+            r#"{"enabled":true}"#
+        );
+        assert_eq!(table.rows[0].values["score"], "4");
+    }
+
+    #[tokio::test]
+    async fn snapshots_read_json_and_file_backed_records() {
+        let tempdir = tempdir().unwrap();
+        write_schema(tempdir.path(), "json_items", item_schema("JSON", false));
+        write_schema(tempdir.path(), "files", item_schema("Files", true));
+        let explorer = ExplorerState::initialize(
+            config(vec![
+                PathBuf::from("schemas/json_items.schema.json"),
+                PathBuf::from("schemas/files.schema.json"),
+            ]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        explorer
+            .storage
+            .store_record(
+                "json_items",
+                json!({"id":"json-a","name":"Metadata only"}),
+                empty(),
+            )
+            .await
+            .unwrap();
+        let stored = explorer
+            .storage
+            .store_record(
+                "files",
+                json!({"id":"file-a","name":"With payload"}),
+                &b"payload"[..],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.bytes_written, 7);
+        assert_eq!(
+            std::fs::read(stored.payload_path.as_ref().unwrap()).unwrap(),
+            b"payload"
+        );
+
+        let snapshot = explorer.snapshot().await;
+        let json_table = snapshot
+            .tables
+            .iter()
+            .find(|table| table.schema_name == "json_items")
+            .unwrap();
+        assert_eq!(json_table.rows[0].values["name"], "Metadata only");
+        let file_table = snapshot
+            .tables
+            .iter()
+            .find(|table| table.schema_name == "files")
+            .unwrap();
+        assert_eq!(file_table.rows[0].values["name"], "With payload");
+    }
+
+    #[tokio::test]
+    async fn snapshots_read_existing_collection_table_rows() {
+        let tempdir = tempdir().unwrap();
+        write_schema(tempdir.path(), "seeded", item_schema("Seeded", false));
+        let explorer = ExplorerState::initialize(
+            config(vec![PathBuf::from("schemas/seeded.schema.json")]),
+            tempdir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO seeded (id, name, details, created_at)
+            VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
+            "#,
+        )
+        .bind("seeded-a")
+        .bind("Seeded item")
+        .bind("From table")
+        .execute(explorer.storage.pool())
+        .await
+        .unwrap();
+
+        let snapshot = explorer.snapshot().await;
+        assert_eq!(snapshot.tables[0].rows.len(), 1);
+        assert_eq!(snapshot.tables[0].rows[0].values["id"], "seeded-a");
+        assert_eq!(snapshot.tables[0].rows[0].values["name"], "Seeded item");
+
+        explorer
+            .update_record(
+                "seeded",
+                "seeded-a",
+                &values(&[("name", "Updated seed")]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            explorer.snapshot().await.tables[0].rows[0].values["name"],
+            "Updated seed"
+        );
     }
 }
