@@ -35,6 +35,22 @@ Generate a pairing token for the auth flow:
 cargo run -- pair --config ./cloud.config.json
 ```
 
+## Demo Data
+
+Seed local SQLite demo records without Python:
+
+```bash
+./scripts/seed_demo_records.sh --count 25
+```
+
+Useful options:
+
+```bash
+./scripts/seed_demo_records.sh --database .cloud-shell/state.db --count 10
+./scripts/seed_demo_records.sh --clear --tables users tracks playlists
+./scripts/seed_demo_records.sh --help
+```
+
 ## Configuration
 
 The project reads a local `cloud.config.json` file from the repository root by default. Start from `cloud.config.json.example`; the live file is intentionally gitignored. The current schema supports:
@@ -105,6 +121,10 @@ Example patterns:
 - `*.your-domain.com` if your tunnel provider supports wildcard routing
 
 If you are using a provider such as Cloudflare Tunnel, keep the DNS record pointed at the provider-managed tunnel target and let the provider route requests to the daemon over the outbound tunnel. If you are using another reverse proxy or tunnel service, follow that provider’s DNS target and public hostname conventions, then keep the config values aligned with the hostname you publish.
+
+## Documentation
+
+- [Drop-In Client SDK](wiki/drop-in-client-sdk.md)
 
 ## Notes
 
