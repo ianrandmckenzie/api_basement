@@ -396,6 +396,8 @@ test('data explorer handles table switching, empty results, empty tables, and mo
   });
   await app.getByRole('button', { name: 'Refresh', exact: true }).click();
   await expect(app.locator('#schema-title')).toHaveText('No tables configured');
+  await app.getByRole('button', { name: 'New', exact: true }).click();
+  await expect(app.locator('#record-status')).toHaveText('Error: No table is available.');
 });
 
 test('dashboard and explorer refresh failures are displayed without breaking navigation', async ({ app }) => {
