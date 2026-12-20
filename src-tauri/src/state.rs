@@ -189,9 +189,191 @@ fn environment_is_development(project_root: &Path) -> bool {
 
         match trimmed.split_once('=') {
             Some((key, value)) if key.trim() == "ENVIRONMENT" => {
-                value.trim().trim_matches('"').eq_ignore_ascii_case("development")
+                value
+                    .trim()
+                    .trim_matches(|quote| quote == '"' || quote == '\'')
+                    .eq_ignore_ascii_case("development")
             }
             _ => false,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api_basement::config::{Branding, TunnelSettings};
+    use tempfile::tempdir;
+
+    fn test_config() -> AppConfig {
+        AppConfig {
+            branding: Branding {
+                name: "Test App".to_string(),
+                primary_color: "#123456".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: vec![
+                "schemas/notes.schema.json".into(),
+                "schemas/tasks.schema.json".into(),
+            ],
+            storage_dir: None,
+            custom_endpoints: Vec::new(),
+            tunnel: TunnelSettings {
+                mode: Some("mock".to_string()),
+                domain: Some("example.com".to_string()),
+                subdomain: Some("test".to_string()),
+                ..Default::default()
+            },
+            cors_origins: Vec::new(),
+            app_packs: Vec::new(),
+            compatibility_routes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dashboard_state_starts_with_defaults_and_applies_updates() {
+        let tempdir = tempdir().unwrap();
+        let state = DashboardState::new(
+            "Test App".to_string(),
+            "#123456".to_string(),
+            tempdir.path().join("missing.css"),
+            ":root { color: red; }".to_string(),
+        );
+
+        let initial = state.snapshot();
+        assert_eq!(initial.brand_name, "Test App");
+        assert_eq!(initial.primary_color, "#123456");
+        assert_eq!(initial.custom_css, ":root { color: red; }");
+        assert_eq!(initial.cpu_usage, 0.0);
+        assert_eq!(initial.storage_status, "starting");
+        assert_eq!(initial.tunnel_backend, "mock");
+
+        state.update(|snapshot| {
+            snapshot.daemon_status = "running".to_string();
+            snapshot.cpu_usage = 12.5;
+            snapshot.tunnel_url = Some("https://test.example.com".to_string());
+        });
+
+        let updated = state.snapshot();
+        assert_eq!(updated.daemon_status, "running");
+        assert_eq!(updated.cpu_usage, 12.5);
+        assert_eq!(
+            updated.tunnel_url.as_deref(),
+            Some("https://test.example.com")
+        );
+    }
+
+    #[test]
+    fn dashboard_snapshot_refreshes_custom_css_from_disk() {
+        let tempdir = tempdir().unwrap();
+        let css_path = tempdir.path().join("custom.css");
+        std::fs::write(&css_path, ":root { color: blue; }").unwrap();
+        let state = DashboardState::new(
+            "Test App".to_string(),
+            "#123456".to_string(),
+            css_path,
+            "fallback".to_string(),
+        );
+
+        assert_eq!(state.snapshot().custom_css, ":root { color: blue; }");
+    }
+
+    #[test]
+    fn settings_state_builds_updates_and_completes_onboarding() {
+        let tempdir = tempdir().unwrap();
+        std::fs::write(tempdir.path().join(".env"), "ENVIRONMENT=development\n").unwrap();
+        let state = SettingsState::new(tempdir.path().to_path_buf(), &test_config(), true);
+
+        let initial = state.snapshot();
+        assert!(initial.enabled);
+        assert!(initial.onboarding_required);
+        assert_eq!(initial.custom_css_path, "styles/custom.css");
+        assert_eq!(initial.cloud_config_path, "cloud.config.json");
+        assert_eq!(
+            initial.schema_paths,
+            vec!["schemas/notes.schema.json", "schemas/tasks.schema.json"]
+        );
+        assert_eq!(state.project_root(), tempdir.path());
+
+        state.update_schema_paths(vec!["schemas/items.schema.json".to_string()]);
+        state.complete_onboarding();
+
+        let updated = state.snapshot();
+        assert_eq!(updated.schema_paths, vec!["schemas/items.schema.json"]);
+        assert!(!updated.onboarding_required);
+    }
+
+    #[test]
+    fn development_environment_accepts_supported_env_syntax() {
+        let tempdir = tempdir().unwrap();
+        let cases = [
+            "ENVIRONMENT=development",
+            "  ENVIRONMENT = \"DEVELOPMENT\"  ",
+            "# ignored\nOTHER=value\nENVIRONMENT='development'",
+        ];
+
+        for contents in cases {
+            std::fs::write(tempdir.path().join(".env"), contents).unwrap();
+            assert!(
+                environment_is_development(tempdir.path()),
+                "expected development for {contents:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn development_environment_rejects_missing_or_non_development_values() {
+        let tempdir = tempdir().unwrap();
+        assert!(!environment_is_development(tempdir.path()));
+
+        for contents in [
+            "",
+            "# ENVIRONMENT=development",
+            "ENVIRONMENT=production",
+            "APP_ENVIRONMENT=development",
+            "ENVIRONMENT",
+        ] {
+            std::fs::write(tempdir.path().join(".env"), contents).unwrap();
+            assert!(
+                !environment_is_development(tempdir.path()),
+                "expected non-development for {contents:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_runtime_replaces_existing_handle() {
+        let runtime = TunnelRuntimeState::new("127.0.0.1:3010".parse().unwrap());
+        let config = test_config();
+
+        let mut first = runtime.replace(&config).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), first.changed())
+            .await
+            .expect("first tunnel status should arrive")
+            .expect("first tunnel status channel should remain open");
+        assert_eq!(
+            first
+                .borrow()
+                .as_ref()
+                .expect("first status should be present")
+                .backend_label,
+            "mock"
+        );
+
+        let mut second = runtime.replace(&config).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), second.changed())
+            .await
+            .expect("replacement tunnel status should arrive")
+            .expect("replacement tunnel status channel should remain open");
+        assert_eq!(
+            second
+                .borrow()
+                .as_ref()
+                .expect("replacement status should be present")
+                .state,
+            "connected"
+        );
+        assert!(first.has_changed().is_err());
+    }
 }

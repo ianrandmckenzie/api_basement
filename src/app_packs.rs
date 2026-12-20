@@ -214,4 +214,60 @@ mod tests {
             assert!(!pack.collections.is_empty());
         }
     }
+
+    #[test]
+    fn app_pack_catalog_ignores_non_json_files() {
+        let tempdir = tempdir().unwrap();
+        let folder = tempdir.path().join("app_packs");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("README.md"), "not a pack").unwrap();
+        write_pack(
+            &folder,
+            "valid.json",
+            json!({
+                "id": "valid",
+                "name": "Valid",
+                "description": "A valid pack",
+                "collections": []
+            }),
+        );
+
+        let packs = list_app_packs(&folder).unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].id, "valid");
+        assert!(packs[0].compatibility_routes.is_empty());
+    }
+
+    #[test]
+    fn app_pack_catalog_reports_invalid_json_with_its_path() {
+        let tempdir = tempdir().unwrap();
+        let folder = tempdir.path().join("app_packs");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("broken.json");
+        fs::write(&path, "{not valid json").unwrap();
+
+        let error = list_app_packs(&folder).unwrap_err();
+        match error {
+            AppPackError::ParseFile {
+                path: error_path, ..
+            } => assert_eq!(error_path, path),
+            other => panic!("expected parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_pack_catalog_reports_missing_required_fields() {
+        let tempdir = tempdir().unwrap();
+        let folder = tempdir.path().join("app_packs");
+        write_pack(
+            &folder,
+            "incomplete.json",
+            json!({"id": "incomplete", "name": "Incomplete"}),
+        );
+
+        assert!(matches!(
+            list_app_packs(&folder),
+            Err(AppPackError::ParseFile { .. })
+        ));
+    }
 }

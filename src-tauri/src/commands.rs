@@ -1182,6 +1182,12 @@ fn resolve_relative_path(root: &Path, relative_path: &str) -> Result<PathBuf, St
 
 fn resolve_snapshot_path(root: &Path, snapshot_path: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(snapshot_path);
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("snapshot path escapes project root".to_string());
+    }
 
     let resolved = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -1524,8 +1530,251 @@ mod tests {
 
     #[test]
     fn schema_names_and_titles_are_normalized() {
-        assert_eq!(schema_file_name("My Tasks").unwrap(), "my_tasks.schema.json");
+        assert_eq!(
+            schema_file_name("My Tasks").unwrap(),
+            "my_tasks.schema.json"
+        );
         assert_eq!(schema_title_from_name("my_tasks"), "My Tasks");
+        assert_eq!(
+            schema_file_name("  Release Notes!!!  ").unwrap(),
+            "release_notes___.schema.json"
+        );
+        assert_eq!(schema_title_from_name("  mixed-CASE_title  "), "Mixed Case Title");
+        assert!(schema_file_name("   ").is_err());
         assert!(schema_file_name("../bad").is_err());
+        assert!(schema_file_name(r"nested\bad").is_err());
+    }
+
+    #[test]
+    fn relative_paths_resolve_only_within_project_root() {
+        let root = test_root();
+        std::fs::create_dir_all(root.join("schemas")).unwrap();
+
+        assert_eq!(
+            resolve_relative_path(&root, "schemas/items.schema.json").unwrap(),
+            root.join("schemas/items.schema.json")
+        );
+        assert!(resolve_relative_path(&root, "../cloud.config.json").is_err());
+        assert!(resolve_relative_path(&root, "schemas/../../outside").is_err());
+        assert!(resolve_relative_path(&root, "/tmp/items.schema.json").is_err());
+    }
+
+    #[test]
+    fn snapshot_paths_accept_absolute_and_relative_paths_inside_root() {
+        let root = test_root();
+        let relative = root.join(".cloud-shell/snapshots/example.json");
+        let absolute = root.join("backup.json");
+
+        assert_eq!(
+            resolve_snapshot_path(&root, ".cloud-shell/snapshots/example.json").unwrap(),
+            relative
+        );
+        assert_eq!(
+            resolve_snapshot_path(&root, absolute.to_str().unwrap()).unwrap(),
+            absolute
+        );
+        assert!(resolve_snapshot_path(&root, "../outside.json").is_err());
+        assert!(resolve_snapshot_path(&root, "/tmp/outside.json").is_err());
+    }
+
+    #[test]
+    fn schema_history_paths_flatten_nested_schema_names() {
+        let root = test_root();
+        assert_eq!(
+            schema_history_dir(&root, "schemas/nested/items.schema.json"),
+            root.join(".cloud-shell/schema-history/nested__items.schema.json")
+        );
+        assert_eq!(
+            schema_history_dir(&root, "other/items.schema.json"),
+            root.join(".cloud-shell/schema-history/other__items.schema.json")
+        );
+    }
+
+    #[test]
+    fn backup_schema_file_creates_a_timestamped_json_copy() {
+        let root = test_root();
+        let schema_path = root.join("schemas/items.schema.json");
+        std::fs::create_dir_all(schema_path.parent().unwrap()).unwrap();
+        std::fs::write(&schema_path, r#"{"title":"Items"}"#).unwrap();
+
+        backup_schema_file(
+            &root,
+            "schemas/items.schema.json",
+            schema_path.as_path(),
+        )
+        .unwrap();
+
+        let history = schema_history_dir(&root, "schemas/items.schema.json");
+        let backups = std::fs::read_dir(history)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert!(backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".json"));
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            r#"{"title":"Items"}"#
+        );
+    }
+
+    #[test]
+    fn backup_schema_file_ignores_non_schemas_and_missing_files() {
+        let root = test_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let live_path = root.join("cloud.config.json");
+        std::fs::write(&root.join("placeholder"), "").unwrap();
+        backup_schema_file(&root, "cloud.config.json", &live_path).unwrap();
+        backup_schema_file(
+            &root,
+            "schemas/missing.schema.json",
+            &root.join("schemas/missing.schema.json"),
+        )
+        .unwrap();
+
+        assert!(!root.join(".cloud-shell/schema-history").exists());
+    }
+
+    #[test]
+    fn pairing_server_url_uses_localhost_for_placeholder_domains() {
+        let mut config = super::AppConfig {
+            branding: api_basement::config::Branding {
+                name: "Test".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: vec![],
+            storage_dir: None,
+            custom_endpoints: vec![],
+            tunnel: Default::default(),
+            cors_origins: vec![],
+            app_packs: vec![],
+            compatibility_routes: vec![],
+        };
+
+        for domain in ["cloud-shell.dev", "your-domain.com"] {
+            config.tunnel.domain = Some(domain.to_string());
+            assert_eq!(pairing_server_url(&config), "http://localhost:3000");
+        }
+    }
+
+    #[test]
+    fn provider_base_urls_default_to_openai() {
+        assert_eq!(
+            normalized_provider_base_url("openai", "http://ignored.example/v1"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalized_provider_base_url("unknown", "http://ignored.example"),
+            "https://api.openai.com/v1"
+        );
+    }
+
+    #[test]
+    fn schema_path_updates_are_persisted_and_refreshed() {
+        let root = test_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("cloud.config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "branding":{"name":"Test","primary_color":"#0ea5e9","logo_path":"assets/logo.svg"},
+                "custom_css_path":"styles/custom.css",
+                "schema_paths":["schemas/existing.schema.json"],
+                "custom_endpoints":[],
+                "app_packs":[],
+                "compatibility_routes":[],
+                "cors_origins":[],
+                "tunnel":{}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = AppConfig::load(&config_path).unwrap();
+        let state = SettingsState::new(root.clone(), &config, false);
+
+        update_schema_paths(&state, |paths| {
+            paths.push("schemas/new.schema.json".to_string());
+        })
+        .unwrap();
+        assert_eq!(
+            state.snapshot().schema_paths,
+            vec![
+                "schemas/existing.schema.json",
+                "schemas/new.schema.json"
+            ]
+        );
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted["schema_paths"].as_array().unwrap().len(), 2);
+
+        let mut refreshed: Value = persisted;
+        refreshed["schema_paths"] =
+            serde_json::json!(["schemas/reloaded.schema.json"]);
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&refreshed).unwrap(),
+        )
+        .unwrap();
+        refresh_schema_paths_from_cloud_config(&state).unwrap();
+        assert_eq!(
+            state.snapshot().schema_paths,
+            vec!["schemas/reloaded.schema.json"]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ai_config_missing_and_invalid_files_are_distinct() {
+        let root = test_root();
+        assert_eq!(read_ai_config(&root).unwrap().provider, "openai");
+
+        let path = ai_config_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "{invalid").unwrap();
+        assert!(!read_ai_config(&root).unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn app_pack_installer_is_idempotent_and_preserves_config_values() {
+        let root = test_root();
+        prepare_test_app_pack(&root);
+        std::fs::write(
+            root.join("cloud.config.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "branding": {"name":"Custom","primary_color":"#abcdef","logo_path":"custom.svg"},
+                "custom_css_path":"styles/custom.css",
+                "schema_paths":["schemas/existing.schema.json"],
+                "custom_endpoints":[],
+                "app_packs":["existing"],
+                "compatibility_routes":[{"alias":"existing","collection":"existing"}],
+                "cors_origins":[],
+                "tunnel":{"mode":"lan"},
+                "unrelated":{"preserve":true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let created = install_app_pack(&root, "fixture").unwrap();
+        let repeated = install_app_pack(&root, "fixture").unwrap();
+        assert_eq!(created.len(), 2);
+        assert!(repeated.is_empty());
+
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("cloud.config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["branding"]["name"], "Custom");
+        assert_eq!(config["unrelated"]["preserve"], true);
+        assert_eq!(config["app_packs"].as_array().unwrap().len(), 2);
+        assert_eq!(config["schema_paths"].as_array().unwrap().len(), 3);
+        assert_eq!(config["compatibility_routes"].as_array().unwrap().len(), 3);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
