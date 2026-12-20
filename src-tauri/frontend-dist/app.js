@@ -672,7 +672,9 @@ function highlightValidationField(errorText) {
   recordEditorNode.querySelectorAll('.record-field-input').forEach((input) => {
     input.classList.remove('ring-2', 'ring-rose-400');
   });
-  const match = String(errorText).match(/(?:metadata failed validation:\s*)?([A-Za-z_][A-Za-z0-9_.-]*):/);
+  const message = String(errorText);
+  const match = message.match(/metadata failed validation:\s*([A-Za-z_][A-Za-z0-9_.-]*):/i)
+    || message.match(/([A-Za-z_][A-Za-z0-9_.-]*):/);
   if (!match) return;
   const fieldName = match[1].split('.').pop();
   const input = recordEditorNode.querySelector(`[name="${CSS.escape(fieldName)}"]`);
@@ -1580,6 +1582,9 @@ async function renderSimpleDataSchemasSection() {
       <input class="settings-editor-input flex-1" name="schema-path-item" value="" placeholder="schemas/tracks.schema.json" />
       <button type="button" class="settings-toolbar-button" data-remove-schema-path>Remove</button>
     `;
+    row.querySelector('[data-remove-schema-path]').addEventListener('click', () => {
+      row.remove();
+    });
     schemaPathListNode.appendChild(row);
   });
   schemaPathListNode.querySelectorAll('[data-remove-schema-path]').forEach((button) => {

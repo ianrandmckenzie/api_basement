@@ -25,6 +25,8 @@ styles/custom.css
 # Editors and IDEs
 .vscode/
 .idea/
+node_modules/
+test-results/
 *.swp
 *.swo
 *~

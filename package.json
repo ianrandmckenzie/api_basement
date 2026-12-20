@@ -1,0 +1,11 @@
+{
+  "name": "api-basement-frontend-tests",
+  "private": true,
+  "scripts": {
+    "test:frontend": "node scripts/clear-frontend-coverage.mjs && playwright test",
+    "test:frontend:coverage": "node scripts/clear-frontend-coverage.mjs && playwright test && node scripts/summarize-frontend-coverage.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
