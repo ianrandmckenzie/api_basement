@@ -124,6 +124,7 @@ If you are using a provider such as Cloudflare Tunnel, keep the DNS record point
 
 ## Documentation
 
+- [Command-Line Interface](wiki/cli.md)
 - [Drop-In Client SDK](wiki/drop-in-client-sdk.md)
 
 ## Notes
