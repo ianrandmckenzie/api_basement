@@ -65,6 +65,7 @@ const onboardingBackButton = document.getElementById('onboarding-back-button');
 const onboardingNextButton = document.getElementById('onboarding-next-button');
 
 let activeView = 'dashboard';
+let settingsContentRenderVersion = 0;
 let activeTableName = null;
 let activeTableSnapshot = null;
 let lastExplorerSnapshot = null;

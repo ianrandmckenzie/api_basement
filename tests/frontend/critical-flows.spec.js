@@ -250,6 +250,25 @@ test('AI config persists model changes and Enter sends chat', async ({ app }) =>
   expect(request.at(-1)).toEqual({ role: 'user', content: 'Create album and photo schemas' });
 });
 
+test('AI navigation clears settings immediately and ignores stale snapshots', async ({ app }) => {
+  await app.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(app.locator('#simple-styles-form')).toBeVisible();
+
+  await app.evaluate(() => {
+    window.__coverageState.state.delayAiSnapshot = true;
+  });
+
+  await app.getByRole('button', { name: 'AI Assistant', exact: true }).click();
+  await expect(app.locator('#settings-content')).toHaveText('Loading AI assistant...');
+  await expect(app.locator('#simple-styles-form')).toHaveCount(0);
+
+  await app.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(app.locator('#simple-styles-form')).toBeVisible();
+  await app.evaluate(() => window.__coverageState.resolveAiSnapshot());
+  await expect(app.locator('#simple-styles-form')).toBeVisible();
+  await expect(app.locator('#ai-chat-input')).toHaveCount(0);
+});
+
 test('AI configuration modal closes and handles provider response failures', async ({ app }) => {
   await app.getByRole('button', { name: 'AI Assistant', exact: true }).click();
   await app.getByRole('button', { name: 'AI Configuration' }).click();

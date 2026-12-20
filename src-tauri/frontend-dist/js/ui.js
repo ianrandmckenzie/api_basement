@@ -192,6 +192,7 @@ function setHealthPill(node, value) {
 
 function setActiveView(view) {
   activeView = view;
+  settingsContentRenderVersion += 1;
 
   dashboardViewNode.classList.toggle('hidden', view !== 'dashboard');
   dataViewNode.classList.toggle('hidden', view !== 'data');

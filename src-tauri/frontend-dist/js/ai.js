@@ -1,10 +1,14 @@
-async function renderAiAssistantSection() {
+async function renderAiAssistantSection(renderVersion = settingsContentRenderVersion) {
   let snapshot;
   try {
     snapshot = await invoke('ai_snapshot');
   } catch (error) {
     snapshot = null;
   }
+  if (activeView !== 'ai-assistant' || renderVersion !== settingsContentRenderVersion) {
+    return;
+  }
+
   const provider = snapshot?.provider || 'openai';
   const baseUrl = snapshot?.base_url || (provider === 'ollama'
     ? 'http://127.0.0.1:11434'

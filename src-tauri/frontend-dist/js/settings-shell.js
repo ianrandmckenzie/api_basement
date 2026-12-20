@@ -12,6 +12,7 @@ async function renderDedicatedPairingView() {
 }
 
 async function renderDedicatedAiView() {
+  const renderVersion = settingsContentRenderVersion;
   settingsBlankStateNode.classList.add('hidden');
   settingsShellNode.classList.remove('hidden');
   settingsModeToggleNode.classList.add('hidden');
@@ -21,7 +22,9 @@ async function renderDedicatedAiView() {
   if (sidebar) sidebar.classList.add('hidden');
   settingsSectionEyebrowNode.textContent = 'AI Assistant';
   settingsSectionTitleNode.textContent = 'AI Assistant';
-  await renderAiAssistantSection();
+  settingsContentNode.innerHTML = '<div class="text-sm text-slate-400">Loading AI assistant...</div>';
+
+  await renderAiAssistantSection(renderVersion);
 }
 
 async function renderSettingsView() {

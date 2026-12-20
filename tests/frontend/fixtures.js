@@ -107,6 +107,11 @@ const test = base.extend({
                 };
                 return structuredClone(state.tunnel);
               case 'ai_snapshot':
+                if (state.delayAiSnapshot) {
+                  await new Promise((resolve) => {
+                    api.resolveAiSnapshot = resolve;
+                  });
+                }
                 if (state.failures.aiSnapshot) throw new Error('ai unavailable');
                 return structuredClone(state.ai);
               case 'ai_save_config':
@@ -232,6 +237,7 @@ function createBridge() {
       schema_paths: ['schemas/items.schema.json'],
       onboarding_required: false,
     },
+    delayAiSnapshot: false,
     files: {
       'styles/custom.css': ':root { --brand-primary: #0ea5e9; }',
       'cloud.config.json': JSON.stringify({
