@@ -103,6 +103,19 @@ impl fmt::Display for TunnelError {
 
 impl std::error::Error for TunnelError {}
 
+fn local_lan_ipv4() -> Option<String> {
+    use std::net::UdpSocket;
+
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    if address.is_unspecified() {
+        None
+    } else {
+        Some(address.to_string())
+    }
+}
+
 #[async_trait]
 pub trait TunnelBackend: Send + Sync + 'static {
     fn label(&self) -> String;
@@ -150,10 +163,11 @@ impl TunnelBackend for LanTunnelBackend {
         config: &TunnelConfig,
         _attempt: u32,
     ) -> Result<TunnelConnection, TunnelError> {
+        let lan_ip = local_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
         Ok(TunnelConnection::stable(
-            format!("http://127.0.0.1:{}", config.local_port),
+            format!("http://{lan_ip}:{}", config.local_port),
             self.label(),
-            "LAN / localhost access".to_string(),
+            format!("LAN address: {lan_ip}:{}", config.local_port),
         ))
     }
 }
@@ -524,6 +538,46 @@ fn backoff_delay(config: &TunnelConfig, attempt: u32) -> Duration {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, Branding, CustomEndpoint, TunnelSettings};
+
+    #[test]
+    fn tunnel_presets_select_expected_backends() {
+        let make_config = |mode: &str| AppConfig {
+            branding: Branding {
+                name: "Test".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: vec![],
+            storage_dir: None,
+            custom_endpoints: vec![],
+            cors_origins: vec![],
+            app_packs: vec![],
+            compatibility_routes: vec![],
+            tunnel: TunnelSettings {
+                mode: Some(mode.to_string()),
+                tailscale_hostname: Some("device.tailnet.ts.net".to_string()),
+                cloudflared_token: Some("test-token".to_string()),
+                command: None,
+                args: vec![],
+                domain: None,
+                subdomain: None,
+            },
+        };
+
+        match TunnelBackendSelection::from_config(&make_config("lan")) {
+            TunnelBackendSelection::Lan(_) => {}
+            _ => panic!("LAN preset should select LAN backend"),
+        }
+        match TunnelBackendSelection::from_config(&make_config("tailscale")) {
+            TunnelBackendSelection::Tailscale(_) => {}
+            _ => panic!("Tailscale preset should select Tailscale backend"),
+        }
+        match TunnelBackendSelection::from_config(&make_config("cloudflared")) {
+            TunnelBackendSelection::Command(_) => {}
+            _ => panic!("Cloudflare preset should select command backend"),
+        }
+    }
 
     #[test]
     fn selects_command_backend_when_configured() {

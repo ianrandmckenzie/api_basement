@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use api_basement::config::AppConfig;
 use api_basement::server;
-use api_basement::tunnel::{self, TunnelConfig};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
@@ -17,7 +16,7 @@ mod explorer;
 mod state;
 
 use explorer::ExplorerState;
-use state::{DashboardState, SettingsState};
+use state::{DashboardState, SettingsState, TunnelRuntimeState};
 
 const TRAY_ICON_RGBA: [u8; 16] = [
     14, 165, 233, 255,
@@ -52,6 +51,7 @@ fn main() {
     );
 
     let settings_state = SettingsState::new(config_dir.clone(), &config, onboarding_required);
+    let tunnel_runtime_state = TunnelRuntimeState::new(daemon_bind);
 
     let explorer_state = tauri::async_runtime::block_on(ExplorerState::initialize(
         config.clone(),
@@ -63,6 +63,7 @@ fn main() {
         .manage(dashboard_state.clone())
         .manage(explorer_state.clone())
         .manage(settings_state.clone())
+        .manage(tunnel_runtime_state.clone())
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
@@ -122,16 +123,9 @@ fn main() {
             });
 
             let tunnel_state = dashboard_state.clone();
+            let tunnel_runtime = tunnel_runtime_state.clone();
             tauri::async_runtime::spawn(async move {
-                let tunnel_handle = tunnel::spawn(
-                    tunnel::TunnelBackendSelection::from_config(&config),
-                    TunnelConfig::from_bind(
-                        daemon_bind,
-                        config.tunnel_domain(),
-                        config.tunnel_subdomain(),
-                    ),
-                );
-                let mut tunnel_updates = tunnel_handle.subscribe();
+                let mut tunnel_updates = tunnel_runtime.replace(&config).await;
 
                 loop {
                     if tunnel_updates.changed().await.is_err() {
@@ -215,6 +209,8 @@ fn main() {
             commands::auth_reissue_pairing_token,
             commands::auth_issue_app_token,
             commands::auth_revoke_app_token,
+            commands::tunnel_preset_snapshot,
+            commands::tunnel_apply_preset,
             commands::ai_snapshot,
             commands::ai_save_config,
             commands::ai_chat,

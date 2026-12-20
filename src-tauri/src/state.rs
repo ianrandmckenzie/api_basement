@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use api_basement::config::AppConfig;
+use api_basement::tunnel::{TunnelHandle, TunnelBackendSelection, TunnelConfig};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -72,6 +75,45 @@ impl DashboardState {
     {
         let mut guard = self.snapshot.lock().expect("dashboard state should lock");
         update(&mut guard);
+    }
+}
+
+#[derive(Clone)]
+pub struct TunnelRuntimeState {
+    handle: Arc<Mutex<Option<TunnelHandle>>>,
+    bind: SocketAddr,
+}
+
+impl TunnelRuntimeState {
+    pub fn new(bind: SocketAddr) -> Self {
+        Self {
+            handle: Arc::new(Mutex::new(None)),
+            bind,
+        }
+    }
+
+    pub async fn replace(
+        &self,
+        config: &AppConfig,
+    ) -> tokio::sync::watch::Receiver<Option<api_basement::tunnel::TunnelStatus>> {
+        let old_handle = self.handle.lock()
+            .expect("tunnel runtime should lock")
+            .take();
+        if let Some(handle) = old_handle {
+            handle.shutdown().await;
+        }
+
+        let handle = api_basement::tunnel::spawn(
+            TunnelBackendSelection::from_config(config),
+            TunnelConfig::from_bind(
+                self.bind,
+                config.tunnel_domain(),
+                config.tunnel_subdomain(),
+            ),
+        );
+        let updates = handle.subscribe();
+        *self.handle.lock().expect("tunnel runtime should lock") = Some(handle);
+        updates
     }
 }
 

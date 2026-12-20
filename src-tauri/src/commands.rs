@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 use crate::explorer::{ExplorerCatalogSnapshot, ExplorerState};
-use crate::state::{DashboardSnapshot, DashboardState, SettingsSnapshot, SettingsState};
+use crate::state::{DashboardSnapshot, DashboardState, SettingsSnapshot, SettingsState, TunnelRuntimeState};
 use api_basement::workspace;
 use api_basement::app_packs;
 use api_basement::auth::AuthManager;
@@ -118,6 +118,148 @@ pub async fn settings_pick_storage_directory() -> Result<Option<String>, String>
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TunnelPresetSnapshot {
+    pub mode: String,
+    pub tailscale_hostname: Option<String>,
+    pub cloudflared_token_configured: bool,
+    pub status: String,
+    pub external_url: Option<String>,
+    pub details: String,
+}
+
+#[tauri::command]
+pub async fn tunnel_preset_snapshot(
+    state: State<'_, SettingsState>,
+    dashboard: State<'_, DashboardState>,
+) -> Result<TunnelPresetSnapshot, String> {
+    let (config, _) = load_app_config_and_auth(state.project_root())?;
+    let dashboard_snapshot = dashboard.snapshot();
+    Ok(TunnelPresetSnapshot {
+        mode: config.tunnel.mode.clone().unwrap_or_else(|| "lan".to_string()),
+        tailscale_hostname: config.tunnel.tailscale_hostname.clone(),
+        cloudflared_token_configured: config
+            .tunnel
+            .cloudflared_token
+            .as_deref()
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false),
+        status: dashboard_snapshot.tunnel_status,
+        external_url: dashboard_snapshot.tunnel_url,
+        details: dashboard_snapshot.tunnel_details,
+    })
+}
+
+#[tauri::command]
+pub async fn tunnel_apply_preset(
+    state: State<'_, SettingsState>,
+    dashboard: State<'_, DashboardState>,
+    runtime: State<'_, TunnelRuntimeState>,
+    mode: String,
+    tailscale_hostname: Option<String>,
+    cloudflared_token: Option<String>,
+) -> Result<TunnelPresetSnapshot, String> {
+    let mode = mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "lan" | "tailscale" | "cloudflared") {
+        return Err("Unknown tunnel preset".to_string());
+    }
+
+    let config_path = state.project_root().join("cloud.config.json");
+    let contents = std::fs::read_to_string(&config_path).map_err(|error| error.to_string())?;
+    let mut value: Value =
+        serde_json::from_str(&contents).map_err(|error| error.to_string())?;
+    let mut config = AppConfig::load(&config_path).map_err(|error| error.to_string())?;
+
+    config.tunnel.mode = Some(mode.clone());
+    config.tunnel.tailscale_hostname = tailscale_hostname
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    config.tunnel.cloudflared_token = cloudflared_token
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if mode == "cloudflared" {
+        config.tunnel.command = Some("cloudflared".to_string());
+        config.tunnel.args = Vec::new();
+    }
+
+    if let Value::Object(map) = &mut value {
+        let mut tunnel_value = map
+            .get("tunnel")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        tunnel_value.insert("mode".to_string(), Value::String(mode.clone()));
+        if let Some(hostname) = &config.tunnel.tailscale_hostname {
+            tunnel_value.insert("tailscale_hostname".to_string(), Value::String(hostname.clone()));
+        } else {
+            tunnel_value.remove("tailscale_hostname");
+        }
+        if let Some(token) = &config.tunnel.cloudflared_token {
+            tunnel_value.insert("cloudflared_token".to_string(), Value::String(token.clone()));
+        } else {
+            tunnel_value.remove("cloudflared_token");
+        }
+        if mode == "cloudflared" {
+            tunnel_value.insert("command".to_string(), Value::String("cloudflared".to_string()));
+            tunnel_value.insert("args".to_string(), Value::Array(Vec::new()));
+        }
+        map.insert("tunnel".to_string(), Value::Object(tunnel_value));
+    }
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+
+    dashboard.update(|snapshot| {
+        snapshot.tunnel_status = "starting".to_string();
+        snapshot.tunnel_details = format!("Starting {mode} tunnel");
+        snapshot.tunnel_url = None;
+    });
+
+    let mut updates = runtime.replace(&config).await;
+    let dashboard_watcher = dashboard.inner().clone();
+    let fallback_backend = mode.clone();
+    tokio::spawn(async move {
+        loop {
+            if updates.changed().await.is_err() {
+                break;
+            }
+            let status = updates.borrow().clone();
+            dashboard_watcher.update(|snapshot| {
+                snapshot.tunnel_status = status
+                    .as_ref()
+                    .map(|status| status.state.clone())
+                    .unwrap_or_else(|| "starting".to_string());
+                snapshot.tunnel_url = status.as_ref().and_then(|status| status.external_url.clone());
+                snapshot.tunnel_backend = status
+                    .as_ref()
+                    .map(|status| status.backend_label.clone())
+                    .unwrap_or_else(|| fallback_backend.clone());
+                snapshot.tunnel_details = status
+                    .as_ref()
+                    .map(|status| status.details.clone())
+                    .unwrap_or_else(|| "waiting for tunnel backend".to_string());
+            });
+        }
+    });
+
+    let dashboard_snapshot = dashboard.snapshot();
+    Ok(TunnelPresetSnapshot {
+        mode,
+        tailscale_hostname: config.tunnel.tailscale_hostname,
+        cloudflared_token_configured: config
+            .tunnel
+            .cloudflared_token
+            .as_deref()
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false),
+        status: dashboard_snapshot.tunnel_status,
+        external_url: dashboard_snapshot.tunnel_url,
+        details: dashboard_snapshot.tunnel_details,
+    })
 }
 
 fn ai_config_path(root: &Path) -> PathBuf {

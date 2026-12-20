@@ -14,7 +14,9 @@ const accentSwatchNode = document.getElementById('accent-swatch');
 const accentValueNode = document.getElementById('accent-value');
 const navDashboardButton = document.getElementById('nav-dashboard-button');
 const navDataButton = document.getElementById('nav-data-button');
+const navPairingButton = document.getElementById('nav-pairing-button');
 const navSettingsButton = document.getElementById('nav-settings-button');
+const navAiButton = document.getElementById('nav-ai-button');
 const settingsModeToggleNode = document.getElementById('settings-mode-toggle');
 const settingsModeSimpleButton = document.getElementById('settings-mode-simple-button');
 const settingsModeAdvancedButton = document.getElementById('settings-mode-advanced-button');
@@ -448,6 +450,9 @@ function readSimpleCloudConfig(contents) {
     tunnel: {
       domain: parsed.tunnel?.domain || '',
       subdomain: parsed.tunnel?.subdomain || '',
+      mode: parsed.tunnel?.mode || 'lan',
+      tailscaleHostname: parsed.tunnel?.tailscale_hostname || '',
+      cloudflaredToken: parsed.tunnel?.cloudflared_token || '',
     },
     corsOrigins: Array.isArray(parsed.cors_origins) ? parsed.cors_origins : [],
     appPacks: Array.isArray(parsed.app_packs) ? parsed.app_packs : [],
@@ -473,6 +478,9 @@ function buildCloudConfigJsonFromSimpleForm(draft, schemaPaths, endpoints) {
       tunnel: {
         domain: draft.tunnel.domain,
         subdomain: draft.tunnel.subdomain,
+        mode: draft.tunnel.mode || 'lan',
+        ...(draft.tunnel.tailscaleHostname ? { tailscale_hostname: draft.tunnel.tailscaleHostname } : {}),
+        ...(draft.tunnel.cloudflaredToken ? { cloudflared_token: draft.tunnel.cloudflaredToken } : {}),
       },
     },
     null,
@@ -693,11 +701,13 @@ function setActiveView(view) {
 
   dashboardViewNode.classList.toggle('hidden', view !== 'dashboard');
   dataViewNode.classList.toggle('hidden', view !== 'data');
-  settingsViewNode.classList.toggle('hidden', view !== 'settings');
+  settingsViewNode.classList.toggle('hidden', view !== 'settings' && view !== 'pairing' && view !== 'ai-assistant');
 
   navDashboardButton.classList.toggle('nav-chip-active', view === 'dashboard');
   navDataButton.classList.toggle('nav-chip-active', view === 'data');
+  navPairingButton.classList.toggle('nav-chip-active', view === 'pairing');
   navSettingsButton.classList.toggle('nav-chip-active', view === 'settings');
+  navAiButton.classList.toggle('nav-chip-active', view === 'ai-assistant');
 
   if (view !== 'data' && editorOpen) {
     hideRecordModal();
@@ -784,18 +794,18 @@ function settingsSectionDefinition(section) {
         title: 'Cloud config',
         path: settingsSnapshot?.cloud_config_path ?? 'cloud.config.json',
       };
-    case 'pairing':
+    case 'tunneling':
       return {
         key: section,
-        label: 'Pairing',
-        title: 'Pairing',
+        label: 'Tunneling',
+        title: 'Tunneling',
         path: null,
       };
-    case 'ai-assistant':
+    case 'custom-endpoints':
       return {
         key: section,
-        label: 'AI Assistant',
-        title: 'AI Assistant',
+        label: 'Custom endpoints',
+        title: 'Custom endpoints',
         path: null,
       };
     case 'custom-styles':
@@ -900,9 +910,8 @@ async function renderOnboardingStep() {
       onboardingChoice = 'ai';
       readOnboardingStepDraft();
       finishOnboarding().then(async () => {
-        activeSettingsSection = 'ai-assistant';
-        setActiveView('settings');
-        await renderSettingsView();
+        setActiveView('ai-assistant');
+        await renderDedicatedAiView();
       });
     });
   }
@@ -1209,6 +1218,201 @@ async function renderSimpleCustomStylesSection() {
   });
 }
 
+async function renderTunnelingSection() {
+  if (!simpleCloudConfigDraft) {
+    const contents = await loadSettingsContent(settingsSectionDefinition('cloud-config').path);
+    simpleCloudConfigDraft = readSimpleCloudConfig(contents);
+  }
+
+  settingsContentNode.innerHTML = `
+    <form id="tunneling-settings-form" class="grid gap-5">
+      <div class="grid gap-4 lg:grid-cols-2">
+        <label class="grid gap-2">
+          <span class="settings-editor-label">Tunnel domain</span>
+          <input class="settings-editor-input" name="tunnel-domain" value="${escapeHtml(simpleCloudConfigDraft.tunnel.domain)}" />
+        </label>
+        <label class="grid gap-2">
+          <span class="settings-editor-label">Tunnel subdomain</span>
+          <input class="settings-editor-input" name="tunnel-subdomain" value="${escapeHtml(simpleCloudConfigDraft.tunnel.subdomain)}" />
+        </label>
+      </div>
+      <div class="grid gap-4 lg:grid-cols-2">
+        <label class="grid gap-2">
+          <span class="settings-editor-label">Preset</span>
+          <select id="tunnel-preset" class="settings-editor-input" name="tunnel-mode">
+            <option value="lan" ${simpleCloudConfigDraft.tunnel.mode === 'lan' ? 'selected' : ''}>Home Wi-Fi / LAN</option>
+            <option value="tailscale" ${simpleCloudConfigDraft.tunnel.mode === 'tailscale' ? 'selected' : ''}>Tailscale</option>
+            <option value="cloudflared" ${simpleCloudConfigDraft.tunnel.mode === 'cloudflared' ? 'selected' : ''}>Cloudflare Tunnel</option>
+          </select>
+        </label>
+        <label class="grid gap-2">
+          <span class="settings-editor-label">Tailscale hostname</span>
+          <input id="tailscale-hostname" class="settings-editor-input" name="tailscale-hostname" value="${escapeHtml(simpleCloudConfigDraft.tunnel.tailscaleHostname)}" placeholder="device.tailnet.ts.net" />
+        </label>
+        <label class="grid gap-2 lg:col-span-2">
+          <span class="settings-editor-label">Cloudflare Tunnel token</span>
+          <input id="cloudflared-token" class="settings-editor-input" name="cloudflared-token" type="password" value="${escapeHtml(simpleCloudConfigDraft.tunnel.cloudflaredToken)}" placeholder="Paste tunnel token" />
+        </label>
+      </div>
+      <div class="grid gap-3 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+        <p class="settings-editor-label">Live status</p>
+        <p id="tunnel-preset-status" class="text-sm text-slate-300">Loading tunnel status...</p>
+        <p id="tunnel-preset-url" class="break-all text-sm text-cyan-300"></p>
+      </div>
+      <div class="flex flex-wrap gap-3">
+        <button id="tunnel-save-button" type="button" class="settings-toolbar-button">Save settings</button>
+        <button id="tunnel-connect-button" type="button" class="settings-toolbar-button settings-toolbar-button-primary">Connect preset</button>
+      </div>
+    </form>
+  `;
+
+  invoke('tunnel_preset_snapshot')
+    .then((snapshot) => {
+      document.getElementById('tunnel-preset-status').textContent = `${snapshot.status} · ${snapshot.details || ''}`;
+      document.getElementById('tunnel-preset-url').textContent = snapshot.external_url || '';
+      if (snapshot.mode) document.getElementById('tunnel-preset').value = snapshot.mode;
+      if (snapshot.tailscale_hostname) document.getElementById('tailscale-hostname').value = snapshot.tailscale_hostname;
+    })
+    .catch((error) => {
+      document.getElementById('tunnel-preset-status').textContent = String(error);
+    });
+
+  document.getElementById('tunnel-save-button').addEventListener('click', () => {
+    const form = document.getElementById('tunneling-settings-form');
+    simpleCloudConfigDraft.tunnel = {
+      domain: form.querySelector('[name="tunnel-domain"]')?.value || '',
+      subdomain: form.querySelector('[name="tunnel-subdomain"]')?.value || '',
+      mode: form.querySelector('[name="tunnel-mode"]')?.value || 'lan',
+      tailscaleHostname: form.querySelector('[name="tailscale-hostname"]')?.value || '',
+      cloudflaredToken: form.querySelector('[name="cloudflared-token"]')?.value || '',
+    };
+    saveSettingsContent(
+      settingsSectionDefinition('cloud-config').path,
+      buildCloudConfigJsonFromSimpleForm(
+        simpleCloudConfigDraft,
+        simpleCloudConfigDraft.schemaPaths,
+        simpleCloudConfigDraft.endpoints
+      ),
+      'Tunneling settings saved.'
+    ).catch((error) => setSettingsStatus(String(error), 'error'));
+  });
+
+  document.getElementById('tunnel-connect-button').addEventListener('click', async () => {
+    try {
+      const form = document.getElementById('tunneling-settings-form');
+      const snapshot = await invoke('tunnel_apply_preset', {
+        mode: form.querySelector('[name="tunnel-mode"]')?.value || 'lan',
+        tailscaleHostname: form.querySelector('[name="tailscale-hostname"]')?.value || null,
+        cloudflaredToken: form.querySelector('[name="cloudflared-token"]')?.value || null,
+      });
+      document.getElementById('tunnel-preset-status').textContent = `${snapshot.status} · ${snapshot.details || ''}`;
+      document.getElementById('tunnel-preset-url').textContent = snapshot.external_url || '';
+      setSettingsStatus(`Tunnel preset applied.`, 'success');
+      await refreshDashboard();
+    } catch (error) {
+      setSettingsStatus(String(error), 'error');
+      document.getElementById('tunnel-preset-status').textContent = String(error);
+    }
+  });
+}
+
+async function renderCustomEndpointsSection() {
+  if (!simpleCloudConfigDraft) {
+    const contents = await loadSettingsContent(settingsSectionDefinition('cloud-config').path);
+    simpleCloudConfigDraft = readSimpleCloudConfig(contents);
+  }
+  settingsContentNode.innerHTML = `
+    <div class="grid gap-5">
+      <div class="flex items-center justify-between gap-3">
+        <div>
+          <p class="settings-editor-label">Custom endpoints</p>
+          <p class="mt-2 text-sm text-slate-400">Create SQL-backed API routes without editing raw JSON.</p>
+        </div>
+        <button id="settings-add-endpoint-button" type="button" class="settings-toolbar-button settings-toolbar-button-primary">Add endpoint</button>
+      </div>
+      <div id="simple-endpoint-list" class="grid gap-4"></div>
+      <button id="settings-save-endpoints-button" type="button" class="settings-toolbar-button settings-toolbar-button-primary">Save endpoints</button>
+    </div>
+  `;
+  const endpointListNode = document.getElementById('simple-endpoint-list');
+  endpointListNode.innerHTML = simpleCloudConfigDraft.endpoints.length
+    ? simpleCloudConfigDraft.endpoints.map((endpoint, index) => renderEndpointRow(endpoint, index)).join('')
+    : '<div class="rounded-2xl border border-dashed border-white/15 px-4 py-6 text-sm text-slate-400">No custom endpoints yet.</div>';
+
+  document.getElementById('settings-add-endpoint-button').addEventListener('click', async () => {
+    const draft = {
+      ...simpleCloudConfigDraft,
+      endpoints: [...simpleCloudConfigDraft.endpoints],
+    };
+    simpleCloudConfigDraft = {
+      ...draft,
+      endpoints: [...draft.endpoints, {
+        name: 'Recent items',
+        method: 'GET',
+        path: '/api/v1/recent',
+        collection: 'items',
+        filterField: '',
+        filterValue: '',
+        sortField: 'created_at',
+        limit: 10,
+        sql_query: 'SELECT * FROM "items" ORDER BY "created_at" DESC LIMIT 10;',
+      }],
+    };
+    await renderCustomEndpointsSection();
+  });
+
+  document.getElementById('settings-save-endpoints-button').addEventListener('click', () => {
+    const draft = {
+      ...simpleCloudConfigDraft,
+      endpoints: Array.from(endpointListNode.querySelectorAll('[data-endpoint-index]')).map((row) => {
+        const index = row.getAttribute('data-endpoint-index');
+        const collection = row.querySelector(`[name="endpoint-collection-${index}"]`)?.value.trim() || '';
+        const filterField = row.querySelector(`[name="endpoint-filter-field-${index}"]`)?.value.trim() || '';
+        const filterValue = row.querySelector(`[name="endpoint-filter-value-${index}"]`)?.value.trim() || '';
+        const sortField = row.querySelector(`[name="endpoint-sort-${index}"]`)?.value.trim() || '';
+        const limit = Math.max(1, Math.min(1000, Number(row.querySelector(`[name="endpoint-limit-${index}"]`)?.value || 10)));
+        let sqlQuery = '';
+        if (collection) {
+          const clauses = [];
+          if (filterField) clauses.push(`WHERE "${filterField.replaceAll('"', '""')}" = '${filterValue.replaceAll("'", "''")}'`);
+          if (sortField) clauses.push(`ORDER BY "${sortField.replaceAll('"', '""')}" DESC`);
+          clauses.push(`LIMIT ${limit}`);
+          sqlQuery = `SELECT * FROM "${collection.replaceAll('"', '""')}" ${clauses.join(' ')};`;
+        }
+        return {
+          name: row.querySelector(`[name="endpoint-name-${index}"]`)?.value || '',
+          method: 'GET',
+          path: row.querySelector(`[name="endpoint-path-${index}"]`)?.value || '',
+          collection,
+          filterField,
+          filterValue,
+          sortField,
+          limit,
+          sql_query: sqlQuery,
+        };
+      }),
+    };
+    saveSettingsContent(
+      settingsSectionDefinition('cloud-config').path,
+      buildCloudConfigJsonFromSimpleForm(draft, draft.schemaPaths, draft.endpoints),
+      'Custom endpoints saved.'
+    ).catch((error) => setSettingsStatus(String(error), 'error'));
+  });
+
+  endpointListNode.querySelectorAll('[data-remove-endpoint]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const index = Number(button.getAttribute('data-remove-endpoint'));
+      const draft = {
+        ...simpleCloudConfigDraft,
+        endpoints: [...simpleCloudConfigDraft.endpoints],
+      };
+      draft.endpoints.splice(index, 1);
+      simpleCloudConfigDraft = draft;
+      await renderCustomEndpointsSection();
+    });
+  });
+}
+
 function renderSimpleSchemaFieldRow(field, index) {
   return `
     <div class="grid gap-3 rounded-2xl border border-white/10 bg-white/5 p-4 lg:grid-cols-[1.2fr_0.7fr_0.7fr_auto]" data-schema-field-index="${index}">
@@ -1298,6 +1502,16 @@ async function renderSimpleDataSchemasSection() {
           </div>
         </label>
         <div class="lg:col-span-2 grid gap-3 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <p class="settings-editor-label">Schema paths</p>
+              <p class="mt-2 text-sm text-slate-400">Choose which schema files are exposed by this workspace.</p>
+            </div>
+            <button id="settings-add-schema-path-button" type="button" class="settings-toolbar-button settings-toolbar-button-primary">Add path</button>
+          </div>
+          <div id="simple-schema-path-list" class="settings-path-list"></div>
+        </div>
+        <div class="lg:col-span-2 grid gap-3 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
           <div>
             <p class="settings-editor-label">App Packs</p>
             <p class="mt-2 text-sm text-slate-400">Provision compatible collections and schemas in one click.</p>
@@ -1348,6 +1562,31 @@ async function renderSimpleDataSchemasSection() {
   const addFieldButton = document.getElementById('settings-add-field-button');
   const restoreSchemaButton = document.getElementById('settings-restore-schema-button');
   const newSchemaInput = document.getElementById('settings-new-schema-name');
+  const schemaPathListNode = document.getElementById('simple-schema-path-list');
+
+  schemaPathListNode.innerHTML = (schemaPaths.length ? schemaPaths : [''])
+    .map((schemaPath, index) => `
+      <div class="flex items-center gap-3 rounded-xl border border-white/10 bg-slate-950/40 px-3 py-2">
+        <input class="settings-editor-input flex-1" name="schema-path-item" value="${escapeHtml(schemaPath)}" placeholder="schemas/tracks.schema.json" />
+        <button type="button" class="settings-toolbar-button" data-remove-schema-path="${index}">Remove</button>
+      </div>
+    `)
+    .join('');
+
+  document.getElementById('settings-add-schema-path-button').addEventListener('click', () => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center gap-3 rounded-xl border border-white/10 bg-slate-950/40 px-3 py-2';
+    row.innerHTML = `
+      <input class="settings-editor-input flex-1" name="schema-path-item" value="" placeholder="schemas/tracks.schema.json" />
+      <button type="button" class="settings-toolbar-button" data-remove-schema-path>Remove</button>
+    `;
+    schemaPathListNode.appendChild(row);
+  });
+  schemaPathListNode.querySelectorAll('[data-remove-schema-path]').forEach((button) => {
+    button.addEventListener('click', () => {
+      button.closest('[class*="rounded-xl"]').remove();
+    });
+  });
 
   if (activeSettingsSchemaPath) {
     schemaSelect.value = activeSettingsSchemaPath;
@@ -1427,9 +1666,43 @@ async function renderSimpleDataSchemasSection() {
       schemaVersion: nextVersion,
     };
 
-    saveSettingsContent(activeSettingsSchemaPath, buildSchemaJsonFromSimpleForm(simpleSchemaDraft, draft.fields), `Schema saved at version v${nextVersion}.`).catch((error) => {
-      setSettingsStatus(String(error), 'error');
-    });
+    const schemaPaths = Array.from(schemaPathListNode.querySelectorAll('[name="schema-path-item"]'))
+      .map((input) => input.value.trim())
+      .filter(Boolean);
+    saveSettingsContent(
+      activeSettingsSchemaPath,
+      buildSchemaJsonFromSimpleForm(simpleSchemaDraft, draft.fields),
+      `Schema saved at version v${nextVersion}.`
+    )
+      .then(async () => {
+        try {
+          const configContents = await loadSettingsContent(settingsSectionDefinition('cloud-config').path);
+          const configDraft = readSimpleCloudConfig(configContents);
+          configDraft.schemaPaths = schemaPaths;
+          await saveSettingsContent(
+            settingsSectionDefinition('cloud-config').path,
+            buildCloudConfigJsonFromSimpleForm(
+              {
+                branding: configDraft.branding,
+                customCssPath: configDraft.customCssPath,
+                storageDir: configDraft.storageDir,
+                tunnel: configDraft.tunnel,
+                corsOrigins: configDraft.corsOrigins,
+                appPacks: configDraft.appPacks,
+                compatibilityRoutes: configDraft.compatibilityRoutes,
+              },
+              schemaPaths,
+              configDraft.endpoints
+            ),
+            'Schema paths saved.'
+          );
+        } catch (error) {
+          setSettingsStatus(String(error), 'error');
+        }
+      })
+      .catch((error) => {
+        setSettingsStatus(String(error), 'error');
+      });
   });
 
   restoreSchemaButton.addEventListener('click', async () => {
@@ -1587,6 +1860,9 @@ function readSimpleCloudConfigDraftFromDom() {
     tunnel: {
       domain: form.querySelector('[name="tunnel-domain"]')?.value || '',
       subdomain: form.querySelector('[name="tunnel-subdomain"]')?.value || '',
+      mode: form.querySelector('[name="tunnel-mode"]')?.value || 'lan',
+      tailscaleHostname: form.querySelector('[name="tailscale-hostname"]')?.value || '',
+      cloudflaredToken: form.querySelector('[name="cloudflared-token"]')?.value || '',
     },
     corsOrigins: simpleCloudConfigDraft?.corsOrigins || [],
     appPacks: simpleCloudConfigDraft?.appPacks || [],
@@ -1637,50 +1913,6 @@ async function renderSimpleCloudConfigSection() {
             <p class="settings-editor-label">Cloud config</p>
             <p class="mt-2 text-sm text-slate-400">Branding stays visible here, and the submenu switches the lower editor.</p>
           </div>
-          <div class="settings-subnav" role="tablist" aria-label="Cloud config sections">
-            <button id="cloud-config-schema-paths-button" type="button" class="settings-subnav-button ${activeCloudConfigTab === 'schema-paths' ? 'settings-subnav-button-active' : ''}">Schema paths</button>
-            <button id="cloud-config-custom-endpoints-button" type="button" class="settings-subnav-button ${activeCloudConfigTab === 'custom-endpoints' ? 'settings-subnav-button-active' : ''}">Custom endpoints</button>
-            <button id="cloud-config-tunneling-button" type="button" class="settings-subnav-button ${activeCloudConfigTab === 'tunneling' ? 'settings-subnav-button-active' : ''}">Tunneling</button>
-          </div>
-        </div>
-
-        <div class="grid gap-4" data-cloud-config-pane="schema-paths" ${activeCloudConfigTab === 'schema-paths' ? '' : 'hidden'}>
-          <div class="flex items-center justify-between gap-3">
-            <div>
-              <p class="settings-editor-label">Schema paths</p>
-              <p class="mt-2 text-sm text-slate-400">Choose which schema files should be exposed by the app.</p>
-            </div>
-            <button id="settings-add-schema-path-button" type="button" class="settings-toolbar-button settings-toolbar-button-primary">Add path</button>
-          </div>
-          <div id="simple-schema-path-list" class="settings-path-list"></div>
-        </div>
-
-        <div class="grid gap-4" data-cloud-config-pane="custom-endpoints" ${activeCloudConfigTab === 'custom-endpoints' ? '' : 'hidden'}>
-          <div class="flex items-center justify-between gap-3">
-            <div>
-              <p class="settings-editor-label">Custom endpoints</p>
-              <p class="mt-2 text-sm text-slate-400">Add SQL-backed API routes without editing raw JSON.</p>
-            </div>
-            <button id="settings-add-endpoint-button" type="button" class="settings-toolbar-button settings-toolbar-button-primary">Add endpoint</button>
-          </div>
-          <div id="simple-endpoint-list" class="grid gap-4"></div>
-        </div>
-
-        <div class="grid gap-4" data-cloud-config-pane="tunneling" ${activeCloudConfigTab === 'tunneling' ? '' : 'hidden'}>
-          <div>
-            <p class="settings-editor-label">Tunneling</p>
-            <p class="mt-2 text-sm text-slate-400">Set the hostname pieces used to build the external tunnel URL.</p>
-          </div>
-          <div class="grid gap-4 lg:grid-cols-2">
-            <label class="grid gap-2">
-              <span class="settings-editor-label">Tunnel domain</span>
-              <input class="settings-editor-input" name="tunnel-domain" value="${escapeHtml(simpleCloudConfigDraft.tunnel.domain)}" />
-            </label>
-            <label class="grid gap-2">
-              <span class="settings-editor-label">Tunnel subdomain</span>
-              <input class="settings-editor-input" name="tunnel-subdomain" value="${escapeHtml(simpleCloudConfigDraft.tunnel.subdomain)}" />
-            </label>
-          </div>
         </div>
 
         <div class="grid gap-4 rounded-2xl border border-white/10 bg-slate-950/60 p-4">
@@ -1702,8 +1934,6 @@ async function renderSimpleCloudConfigSection() {
     </form>
   `;
 
-  const schemaListNode = document.getElementById('simple-schema-path-list');
-  const endpointListNode = document.getElementById('simple-endpoint-list');
   const settingsBrowseStorageButton = document.getElementById('settings-browse-storage');
   settingsBrowseStorageButton?.addEventListener('click', async () => {
     try {
@@ -1717,89 +1947,6 @@ async function renderSimpleCloudConfigSection() {
     } catch (error) {
       setSettingsStatus(String(error), 'error');
     }
-  });
-
-  const switchCloudConfigTab = async (tab) => {
-    simpleCloudConfigDraft = readSimpleCloudConfigDraftFromDom();
-    activeCloudConfigTab = tab;
-    await renderSimpleCloudConfigSection();
-  };
-
-  document.getElementById('cloud-config-schema-paths-button').addEventListener('click', () => {
-    switchCloudConfigTab('schema-paths').catch((error) => setSettingsStatus(String(error), 'error'));
-  });
-
-  document.getElementById('cloud-config-custom-endpoints-button').addEventListener('click', () => {
-    switchCloudConfigTab('custom-endpoints').catch((error) => setSettingsStatus(String(error), 'error'));
-  });
-
-  document.getElementById('cloud-config-tunneling-button').addEventListener('click', () => {
-    switchCloudConfigTab('tunneling').catch((error) => setSettingsStatus(String(error), 'error'));
-  });
-
-  schemaListNode.innerHTML = (simpleCloudConfigDraft.schemaPaths.length
-    ? simpleCloudConfigDraft.schemaPaths
-    : [''])
-    .map(
-      (schemaPath, index) => `
-        <div class="flex items-center gap-3 rounded-xl border border-white/10 bg-slate-950/40 px-3 py-2">
-          <input class="settings-editor-input flex-1" name="schema-path-item" value="${escapeHtml(schemaPath)}" placeholder="schemas/tracks.schema.json" />
-          <button type="button" class="settings-toolbar-button" data-remove-schema-path="${index}">Remove</button>
-        </div>
-      `
-    )
-    .join('');
-
-  endpointListNode.innerHTML = simpleCloudConfigDraft.endpoints.length
-    ? simpleCloudConfigDraft.endpoints.map((endpoint, index) => renderEndpointRow(endpoint, index)).join('')
-    : '<div class="rounded-2xl border border-dashed border-white/15 px-4 py-6 text-sm text-slate-400">Add an endpoint to make the config form useful.</div>';
-
-  document.getElementById('settings-add-schema-path-button').addEventListener('click', async () => {
-    const draft = readSimpleCloudConfigDraftFromDom();
-    simpleCloudConfigDraft = {
-      ...draft,
-      schemaPaths: [...draft.schemaPaths, ''],
-    };
-    await renderSimpleCloudConfigSection();
-  });
-
-  schemaListNode.querySelectorAll('[data-remove-schema-path]').forEach((button) => {
-    button.addEventListener('click', async () => {
-      const index = Number(button.getAttribute('data-remove-schema-path'));
-      const draft = readSimpleCloudConfigDraftFromDom();
-      draft.schemaPaths.splice(index, 1);
-      simpleCloudConfigDraft = draft;
-      await renderSimpleCloudConfigSection();
-    });
-  });
-
-  document.getElementById('settings-add-endpoint-button').addEventListener('click', async () => {
-    const draft = readSimpleCloudConfigDraftFromDom();
-    simpleCloudConfigDraft = {
-      ...draft,
-      endpoints: [...draft.endpoints, {
-        name: 'Recent items',
-        method: 'GET',
-        path: '/api/v1/recent',
-        collection: 'items',
-        filterField: '',
-        filterValue: '',
-        sortField: 'created_at',
-        limit: 10,
-        sql_query: 'SELECT * FROM "items" ORDER BY "created_at" DESC LIMIT 10;',
-      }],
-    };
-    await renderSimpleCloudConfigSection();
-  });
-
-  endpointListNode.querySelectorAll('[data-remove-endpoint]').forEach((button) => {
-    button.addEventListener('click', async () => {
-      const index = Number(button.getAttribute('data-remove-endpoint'));
-      const draft = readSimpleCloudConfigDraftFromDom();
-      draft.endpoints.splice(index, 1);
-      simpleCloudConfigDraft = draft;
-      await renderSimpleCloudConfigSection();
-    });
   });
 
   document.getElementById('settings-save-button').addEventListener('click', () => {
@@ -2397,6 +2544,32 @@ async function renderDataSchemasSection() {
   });
 }
 
+async function renderDedicatedPairingView() {
+  settingsBlankStateNode.classList.add('hidden');
+  settingsShellNode.classList.remove('hidden');
+  settingsModeToggleNode.classList.add('hidden');
+  settingsShellNode.classList.remove('lg:grid');
+  settingsShellNode.classList.remove('lg:grid-cols-[0.28fr_0.72fr]');
+  const sidebar = document.getElementById('settings-sidebar-shell');
+  if (sidebar) sidebar.classList.add('hidden');
+  settingsSectionEyebrowNode.textContent = 'Pairing';
+  settingsSectionTitleNode.textContent = 'Pairing';
+  await renderPairingSection();
+}
+
+async function renderDedicatedAiView() {
+  settingsBlankStateNode.classList.add('hidden');
+  settingsShellNode.classList.remove('hidden');
+  settingsModeToggleNode.classList.add('hidden');
+  settingsShellNode.classList.remove('lg:grid');
+  settingsShellNode.classList.remove('lg:grid-cols-[0.28fr_0.72fr]');
+  const sidebar = document.getElementById('settings-sidebar-shell');
+  if (sidebar) sidebar.classList.add('hidden');
+  settingsSectionEyebrowNode.textContent = 'AI Assistant';
+  settingsSectionTitleNode.textContent = 'AI Assistant';
+  await renderAiAssistantSection();
+}
+
 async function renderSettingsView() {
   if (!settingsSnapshot?.enabled) {
     renderSettingsBlank();
@@ -2405,17 +2578,21 @@ async function renderSettingsView() {
 
   settingsBlankStateNode.classList.add('hidden');
   settingsShellNode.classList.remove('hidden');
+  settingsShellNode.classList.add('lg:grid');
+  settingsShellNode.classList.add('lg:grid-cols-[0.28fr_0.72fr]');
+  const settingsSidebar = document.getElementById('settings-sidebar-shell');
+  if (settingsSidebar) settingsSidebar.classList.remove('hidden');
   settingsModeToggleNode.classList.remove('hidden');
   settingsModeToggleNode.dataset.mode = settingsEditorMode;
   settingsModeSimpleButton.classList.toggle('font-semibold', settingsEditorMode === 'simple');
   settingsModeAdvancedButton.classList.toggle('font-semibold', settingsEditorMode === 'advanced');
 
   const sections = [
-    settingsSectionDefinition('custom-styles'),
-    settingsSectionDefinition('data-schemas'),
     settingsSectionDefinition('cloud-config'),
-    settingsSectionDefinition('pairing'),
-    settingsSectionDefinition('ai-assistant'),
+    settingsSectionDefinition('data-schemas'),
+    settingsSectionDefinition('tunneling'),
+    settingsSectionDefinition('custom-endpoints'),
+    settingsSectionDefinition('custom-styles'),
   ];
 
   settingsSidebarNode.innerHTML = sections
@@ -2447,10 +2624,10 @@ async function renderSettingsView() {
       await renderSimpleDataSchemasSection();
     } else if (activeSettingsSection === 'cloud-config') {
       await renderSimpleCloudConfigSection();
-    } else if (activeSettingsSection === 'pairing') {
-      await renderPairingSection();
-    } else if (activeSettingsSection === 'ai-assistant') {
-      await renderAiAssistantSection();
+    } else if (activeSettingsSection === 'tunneling') {
+      await renderTunnelingSection();
+    } else if (activeSettingsSection === 'custom-endpoints') {
+      await renderCustomEndpointsSection();
     } else {
       await renderSimpleCustomStylesSection();
     }
@@ -2459,10 +2636,10 @@ async function renderSettingsView() {
       await renderDataSchemasSection();
     } else if (activeSettingsSection === 'cloud-config') {
       await renderCloudConfigSection();
-    } else if (activeSettingsSection === 'pairing') {
-      await renderPairingSection();
-    } else if (activeSettingsSection === 'ai-assistant') {
-      await renderAiAssistantSection();
+    } else if (activeSettingsSection === 'tunneling') {
+      await renderTunnelingSection();
+    } else if (activeSettingsSection === 'custom-endpoints') {
+      await renderCustomEndpointsSection();
     } else {
       await renderCustomStylesSection();
     }
@@ -2755,9 +2932,17 @@ async function deleteRecord() {
 
 navDashboardButton.addEventListener('click', () => setActiveView('dashboard'));
 navDataButton.addEventListener('click', () => setActiveView('data'));
+navPairingButton.addEventListener('click', () => {
+  setActiveView('pairing');
+  renderDedicatedPairingView().catch((error) => setSettingsStatus(String(error), 'error'));
+});
 navSettingsButton.addEventListener('click', () => {
   setActiveView('settings');
   renderSettingsView().catch((error) => setSettingsStatus(String(error), 'error'));
+});
+navAiButton.addEventListener('click', () => {
+  setActiveView('ai-assistant');
+  renderDedicatedAiView().catch((error) => setSettingsStatus(String(error), 'error'));
 });
 settingsModeSimpleButton.addEventListener('click', async () => {
   setSettingsMode('simple');

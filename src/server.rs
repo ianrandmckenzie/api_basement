@@ -29,6 +29,7 @@ struct ServerState {
     storage: StorageEngine,
     allowed_collections: Arc<BTreeSet<String>>,
     compatibility_routes: Arc<HashMap<String, String>>,
+    ai_config_path: Option<PathBuf>,
     auth: AuthManager,
 }
 
@@ -107,7 +108,12 @@ pub async fn run_with_storage_engine(
     );
     let _tunnel_guard = tunnel;
 
-    let router = build_router(&config, storage, auth)?;
+    let router = build_router_with_ai_config(
+        &config,
+        storage,
+        auth,
+        config_dir.map(|path| path.join(".cloud-shell/ai.json")),
+    )?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("HTTP server listening on http://{bind}");
     axum::serve(listener, router).await?;
@@ -119,6 +125,15 @@ pub fn build_router(
     config: &AppConfig,
     storage: StorageEngine,
     auth: AuthManager,
+) -> Result<Router, ServerError> {
+    build_router_with_ai_config(config, storage, auth, None)
+}
+
+pub fn build_router_with_ai_config(
+    config: &AppConfig,
+    storage: StorageEngine,
+    auth: AuthManager,
+    ai_config_path: Option<PathBuf>,
 ) -> Result<Router, ServerError> {
     let allowed_collections = config
         .schema_paths
@@ -135,12 +150,15 @@ pub fn build_router(
         storage,
         allowed_collections: Arc::new(allowed_collections),
         compatibility_routes: Arc::new(compatibility_routes),
+        ai_config_path,
         auth,
     };
 
     let mut router = Router::new()
         .route("/", get(root_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/ai/status", get(ai_status_handler))
+        .route("/api/ai/complete", post(ai_complete_handler))
         .route(
             "/api/v1/{collection}",
             get(collection_list_handler).post(collection_create_handler),
@@ -211,20 +229,238 @@ async fn health_handler() -> impl IntoResponse {
     }))
 }
 
+#[derive(Clone, Default, serde::Deserialize)]
+struct AiProxyConfig {
+    provider: String,
+    api_key: String,
+    base_url: String,
+    model: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AiCompleteRequest {
+    prompt: Option<String>,
+    messages: Option<Vec<AiCompleteMessage>>,
+    model: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AiCompleteMessage {
+    role: String,
+    content: String,
+}
+
+fn read_ai_proxy_config(state: &ServerState) -> Option<AiProxyConfig> {
+    let path = state.ai_config_path.as_ref()?;
+    let contents = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+async fn ai_status_handler(State(state): State<ServerState>) -> impl IntoResponse {
+    let Some(config) = read_ai_proxy_config(&state) else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "configured": false,
+                "provider": null,
+                "model": null,
+            })),
+        )
+            .into_response();
+    };
+    let configured = !config.model.trim().is_empty()
+        && (config.provider == "ollama" || !config.api_key.trim().is_empty());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "configured": configured,
+            "provider": config.provider,
+            "model": config.model,
+        })),
+    )
+        .into_response()
+}
+
+async fn ai_complete_handler(
+    State(state): State<ServerState>,
+    Json(request): Json<AiCompleteRequest>,
+) -> impl IntoResponse {
+    let Some(config) = read_ai_proxy_config(&state) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"AI provider is not configured"})),
+        )
+            .into_response();
+    };
+    let model = request
+        .model
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| config.model.clone());
+    if model.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"AI model is not configured"})),
+        )
+            .into_response();
+    }
+
+    let messages = request.messages.unwrap_or_else(|| {
+        vec![AiCompleteMessage {
+            role: "user".to_string(),
+            content: request.prompt.unwrap_or_default(),
+        }]
+    });
+    let client = reqwest::Client::new();
+    let result = match config.provider.as_str() {
+        "anthropic" => ai_proxy_anthropic(&client, &config, &model, &messages).await,
+        "ollama" => ai_proxy_ollama(&client, &config, &model, &messages).await,
+        "openai" | "openai-compatible" => {
+            ai_proxy_openai(&client, &config, &model, &messages).await
+        }
+        _ => Err("Unsupported AI provider".to_string()),
+    };
+    match result {
+        Ok(reply) => (StatusCode::OK, Json(json!({"reply": reply}))).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({"error": error}))).into_response(),
+    }
+}
+
+async fn ai_proxy_openai(
+    client: &reqwest::Client,
+    config: &AiProxyConfig,
+    model: &str,
+    messages: &[AiCompleteMessage],
+) -> Result<String, String> {
+    let base_url = if config.base_url.trim().is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        config.base_url.trim_end_matches('/')
+    };
+    let request_messages = messages
+        .iter()
+        .filter(|message| message.role == "user" || message.role == "assistant")
+        .map(|message| json!({"role": message.role, "content": message.content}))
+        .collect::<Vec<_>>();
+    let response = client
+        .post(format!("{base_url}/chat/completions"))
+        .bearer_auth(&config.api_key)
+        .json(&json!({"model": model, "messages": request_messages, "temperature": 0.2}))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("AI provider returned {}.", response.status()));
+    }
+    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+    Ok(value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("No response was returned.")
+        .to_string())
+}
+
+async fn ai_proxy_anthropic(
+    client: &reqwest::Client,
+    config: &AiProxyConfig,
+    model: &str,
+    messages: &[AiCompleteMessage],
+) -> Result<String, String> {
+    let request_messages = messages
+        .iter()
+        .filter(|message| message.role == "user" || message.role == "assistant")
+        .map(|message| json!({"role": message.role, "content": message.content}))
+        .collect::<Vec<_>>();
+    let response = client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", &config.api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model": model, "max_tokens": 4096, "messages": request_messages}))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("AI provider returned {}.", response.status()));
+    }
+    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+    Ok(value
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .next()
+        })
+        .unwrap_or("No response was returned.")
+        .to_string())
+}
+
+async fn ai_proxy_ollama(
+    client: &reqwest::Client,
+    config: &AiProxyConfig,
+    model: &str,
+    messages: &[AiCompleteMessage],
+) -> Result<String, String> {
+    let base_url = if config.base_url.trim().is_empty() {
+        "http://127.0.0.1:11434"
+    } else {
+        config.base_url.trim_end_matches('/')
+    };
+    let request_messages = messages
+        .iter()
+        .filter(|message| message.role == "user" || message.role == "assistant")
+        .map(|message| json!({"role": message.role, "content": message.content}))
+        .collect::<Vec<_>>();
+    let response = client
+        .post(format!("{base_url}/api/chat"))
+        .json(&json!({"model": model, "messages": request_messages, "stream": false}))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("AI provider returned {}.", response.status()));
+    }
+    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+    Ok(value
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("No response was returned.")
+        .to_string())
+}
+
 async fn client_sdk_handler() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         r#"const createBasementClient = ({url, token}) => {
-  const headers = {"Content-Type":"application/json"};
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const base = String(url || "").replace(/\/$/, "");
+  const authHeaders = token ? {Authorization:`Bearer ${token}`} : {};
+  const jsonHeaders = {"Content-Type":"application/json", ...authHeaders};
+  const request = async (path, options = {}) => {
+    const response = await fetch(`${base}${path}`, options);
+    if (!response.ok) {
+      let detail = "";
+      try { detail = await response.text(); } catch (_error) {}
+      throw new Error(`api_basement ${response.status}: ${detail || response.statusText}`);
+    }
+    return response;
+  };
   const collection = (name) => ({
-    list: () => fetch(`${url}/api/v1/${name}`, {headers}).then(r => r.json()),
-    get: (id) => fetch(`${url}/api/v1/${name}/${encodeURIComponent(id)}`, {headers}).then(r => r.json()),
-    create: (data) => fetch(`${url}/api/v1/${name}`, {method:"POST", headers, body:JSON.stringify(data)}).then(r => r.json()),
-    update: (id, data) => fetch(`${url}/api/v1/${name}/${encodeURIComponent(id)}`, {method:"PUT", headers, body:JSON.stringify(data)}).then(r => r.json()),
-    remove: (id) => fetch(`${url}/api/v1/${name}/${encodeURIComponent(id)}`, {method:"DELETE", headers})
+    list: async () => (await request(`/api/v1/${encodeURIComponent(name)}`, {headers:authHeaders})).json(),
+    get: async (id) => (await request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}`, {headers:authHeaders})).json(),
+    create: async (data) => (await request(`/api/v1/${encodeURIComponent(name)}`, {method:"POST", headers:jsonHeaders, body:JSON.stringify(data)})).json(),
+    update: async (id, data) => (await request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}`, {method:"PUT", headers:jsonHeaders, body:JSON.stringify(data)})).json(),
+    remove: (id) => request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}`, {method:"DELETE", headers:authHeaders}).then(r => r.status === 204 ? null : r.json()),
+    file: (id) => request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}/file`, {headers:authHeaders}).then(r => r.blob()),
+    artwork: (id) => request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}/artwork`, {headers:authHeaders}).then(r => r.blob()),
+    uploadFile: (id, blob, contentType) => request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}/file`, {method:"PUT", headers:{...authHeaders, "Content-Type":contentType || "application/octet-stream"}, body:blob}).then(r => r.json()),
+    uploadArtwork: (id, blob, contentType) => request(`/api/v1/${encodeURIComponent(name)}/${encodeURIComponent(id)}/artwork`, {method:"PUT", headers:{...authHeaders, "Content-Type":contentType || "application/octet-stream"}, body:blob}).then(r => r.json())
   });
-  return {collection};
+  return {
+    collection,
+    health: () => request("/api/health").then(r => r.json()),
+    aiStatus: () => request("/api/ai/status", {headers:authHeaders}).then(r => r.json()),
+    aiComplete: (prompt, options = {}) => request("/api/ai/complete", {method:"POST", headers:jsonHeaders, body:JSON.stringify({prompt, ...options})}).then(r => r.json())
+  };
 };
 if (typeof window !== "undefined") window.createBasementClient = createBasementClient;
 "#,
@@ -1530,6 +1766,96 @@ mod tests {
             .await
             .expect("generated table should remain queryable");
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn ai_status_and_sdk_routes_work() {
+        let config = test_config(vec!["*".to_string()], vec![]);
+        let ai_tempdir = tempdir().expect("tempdir should create");
+        let ai_dir = ai_tempdir.path().join(".cloud-shell");
+        std::fs::create_dir_all(&ai_dir).unwrap();
+        std::fs::write(
+            ai_dir.join("ai.json"),
+            r#"{"provider":"ollama","api_key":"","base_url":"http://127.0.0.1:11434","model":"llama3.2"}"#,
+        )
+        .unwrap();
+        let storage_tempdir = tempdir().expect("storage tempdir should create");
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {"name":{"type":"string"}},
+                "required":["name"],
+                "additionalProperties":true
+            }))
+            .expect("schema should compile"),
+        );
+        let storage = StorageEngine::in_memory(schemas, storage_tempdir.path())
+            .await
+            .expect("storage should initialize");
+        let auth = test_auth_manager();
+        let router = build_router_with_ai_config(
+            &config,
+            storage,
+            auth.clone(),
+            Some(ai_dir.join("ai.json")),
+        )
+        .expect("router should build");
+        let bearer = bearer_for(&auth, &config);
+
+        let missing_auth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/ai/status")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let ai_status = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/ai/status")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(ai_status.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ai_status.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["configured"], true);
+        assert_eq!(status["provider"], "ollama");
+        assert_eq!(status["model"], "llama3.2");
+
+        let sdk = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/sdk/client.js")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should succeed");
+        assert_eq!(sdk.status(), StatusCode::OK);
+        let sdk_body = axum::body::to_bytes(sdk.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sdk_text = String::from_utf8(sdk_body.to_vec()).unwrap();
+        assert!(sdk_text.contains("uploadFile"));
+        assert!(sdk_text.contains("aiComplete"));
     }
 
     #[tokio::test]
