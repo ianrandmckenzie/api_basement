@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 
 use jsonschema::JSONSchema;
 use serde_json::{json, Map, Value};
@@ -16,7 +17,7 @@ const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct StorageEngine {
     pool: SqlitePool,
-    schemas: Arc<HashMap<String, CollectionSchema>>,
+    schemas: Arc<RwLock<HashMap<String, CollectionSchema>>>,
     storage_dir: PathBuf,
 }
 
@@ -62,7 +63,7 @@ impl StorageEngine {
     ) -> Result<Self, StorageError> {
         let engine = Self {
             pool,
-            schemas: Arc::new(schemas),
+            schemas: Arc::new(RwLock::new(schemas)),
             storage_dir: storage_dir.into(),
         };
 
@@ -85,6 +86,19 @@ impl StorageEngine {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub async fn add_collection_schema(
+        &self,
+        collection_id: &str,
+        schema_json: Value,
+    ) -> Result<(), StorageError> {
+        let schema = Self::collection_schema_from_value(schema_json)?;
+        self.schemas
+            .write()
+            .await
+            .insert(collection_id.to_string(), schema);
+        self.ensure_collection_table(collection_id).await
     }
 
     pub fn collection_schema_from_value(
@@ -380,13 +394,15 @@ impl StorageEngine {
         collection_id: &str,
         metadata: Value,
     ) -> Result<Value, StorageError> {
-        let schema =
-            self.schemas
+        {
+            let schemas = self.schemas.read().await;
+            let schema = schemas
                 .get(collection_id)
                 .ok_or_else(|| StorageError::MissingSchema {
                     collection_id: collection_id.to_owned(),
                 })?;
-        schema.validate(&metadata)?;
+            schema.validate(&metadata)?;
+        };
 
         self.ensure_collection_table(collection_id).await?;
 
@@ -438,12 +454,14 @@ impl StorageEngine {
         id: &str,
         metadata: Value,
     ) -> Result<Option<Value>, StorageError> {
-        let schema =
-            self.schemas
+        {
+            let schemas = self.schemas.read().await;
+            schemas
                 .get(collection_id)
                 .ok_or_else(|| StorageError::MissingSchema {
                     collection_id: collection_id.to_owned(),
                 })?;
+        }
         let found = self.get_record_with_payload(collection_id, id).await?;
         let (integer_id, merged_metadata) = if let Some((integer_id, old_metadata, _, _)) = found {
             let mut merged = old_metadata;
@@ -466,7 +484,15 @@ impl StorageEngine {
             (0, merged)
         };
 
-        schema.validate(&merged_metadata)?;
+        {
+            let schemas = self.schemas.read().await;
+            let schema = schemas
+                .get(collection_id)
+                .ok_or_else(|| StorageError::MissingSchema {
+                    collection_id: collection_id.to_owned(),
+                })?;
+            schema.validate(&merged_metadata)?;
+        }
 
         let table_record_exists = integer_id == 0
             && self
@@ -773,14 +799,16 @@ impl StorageEngine {
     where
         R: AsyncRead + Unpin + Send,
     {
-        let schema =
-            self.schemas
+        let file_upload = {
+            let schemas = self.schemas.read().await;
+            let schema = schemas
                 .get(collection_id)
                 .ok_or_else(|| StorageError::MissingSchema {
                     collection_id: collection_id.to_owned(),
                 })?;
-
-        schema.validate(&metadata)?;
+            schema.validate(&metadata)?;
+            schema.file_upload
+        };
 
         fs::create_dir_all(&self.storage_dir)
             .await
@@ -789,7 +817,7 @@ impl StorageEngine {
         let mut payload_path = None;
         let mut bytes_written = 0_u64;
 
-        let payload_json = if schema.file_upload {
+        let payload_json = if file_upload {
             let file_path = self.next_payload_path(collection_id);
             if let Some(parent) = file_path.parent() {
                 fs::create_dir_all(parent)
@@ -978,7 +1006,13 @@ impl StorageEngine {
             .map_err(|source| StorageError::Sqlx { source })?;
         }
 
-        let collection_ids = self.schemas.keys().cloned().collect::<Vec<_>>();
+        let collection_ids = self
+            .schemas
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
         for collection_id in collection_ids {
             self.ensure_collection_table(&collection_id).await?;
         }
@@ -991,10 +1025,16 @@ impl StorageEngine {
         deleted_collection: &str,
         deleted_id: &str,
     ) -> Result<(), StorageError> {
-        let Some(schema) = self.schemas.get(deleted_collection) else {
+        let cascades = self
+            .schemas
+            .read()
+            .await
+            .get(deleted_collection)
+            .map(|schema| schema.cascade_remove_from.clone())
+            .unwrap_or_default();
+        if cascades.is_empty() {
             return Ok(());
         };
-        let cascades = schema.cascade_remove_from.clone();
 
         for cascade in cascades {
             let (target_collection, field_path) = match cascade.rsplit_once('.') {
@@ -1054,9 +1094,9 @@ impl StorageEngine {
 
     async fn ensure_collection_table(&self, collection_id: &str) -> Result<(), StorageError> {
         let mut column_sql = vec!["\"id\" TEXT PRIMARY KEY".to_string()];
-        if let Some(schema) = self.schemas.get(collection_id) {
+        if let Some(schema) = self.schemas.read().await.get(collection_id) {
             for column in &schema.property_names {
-                if column == "id" {
+                if column == "id" || column == "created_at" {
                     continue;
                 }
                 column_sql.push(format!("\"{}\" TEXT", column.replace('"', "\"\"")));
@@ -1073,9 +1113,9 @@ impl StorageEngine {
         .await
         .map_err(|source| StorageError::Sqlx { source })?;
 
-        if let Some(schema) = self.schemas.get(collection_id) {
+        if let Some(schema) = self.schemas.read().await.get(collection_id) {
             for column in &schema.property_names {
-                if column == "id" {
+                if column == "id" || column == "created_at" {
                     continue;
                 }
                 let alter = format!(
@@ -1097,12 +1137,15 @@ impl StorageEngine {
         metadata: &Value,
     ) -> Result<(), StorageError> {
         self.ensure_collection_table(collection_id).await?;
-        let schema =
-            self.schemas
-                .get(collection_id)
-                .ok_or_else(|| StorageError::MissingSchema {
-                    collection_id: collection_id.to_owned(),
-                })?;
+        let schema_property_names = self
+            .schemas
+            .read()
+            .await
+            .get(collection_id)
+            .map(|schema| schema.property_names.clone())
+            .ok_or_else(|| StorageError::MissingSchema {
+                collection_id: collection_id.to_owned(),
+            })?;
 
         let record_id = metadata
             .get("id")
@@ -1112,7 +1155,7 @@ impl StorageEngine {
 
         let mut columns = vec!["id".to_string()];
         let mut values = vec![record_id];
-        let mut column_names = schema.property_names.clone();
+        let mut column_names = schema_property_names;
         if let Value::Object(object) = metadata {
             for key in object.keys() {
                 if !column_names.iter().any(|column| column == key) {
@@ -1181,7 +1224,16 @@ impl CollectionSchema {
     pub fn validate(&self, metadata: &Value) -> Result<(), StorageError> {
         self.validator.validate(metadata).map_err(|errors| {
             let message = errors
-                .map(|error| error.to_string())
+                .map(|error| {
+                    let instance_location = error.instance_path.to_string();
+                    let field = instance_location.trim_start_matches('/').replace('/', ".");
+                    let detail = error.to_string();
+                    if field.is_empty() {
+                        detail.replace("Required properties are not present:", "Missing field:")
+                    } else {
+                        format!("{field}: {detail}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
 
@@ -1383,6 +1435,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validation_errors_include_field_paths() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "events".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "name": {"type":"string"},
+                    "created_at": {"type":"string","format":"date-time"}
+                },
+                "required": ["name", "created_at"],
+                "additionalProperties": true
+            }))
+            .expect("event schema should compile"),
+        );
+        let engine = StorageEngine::in_memory(schemas, tempdir.path())
+            .await
+            .expect("storage engine should initialize");
+
+        let error = engine
+            .create_json_record("events", json!({"name":"Invalid event","created_at":""}))
+            .await
+            .expect_err("invalid date-time should fail");
+        assert!(matches!(
+            error,
+            StorageError::MetadataValidation { ref message }
+                if message.contains("created_at") && message.contains("date-time")
+        ));
+    }
+
+    #[tokio::test]
     async fn rejects_metadata_that_fails_schema_validation() {
         let tempdir = tempdir().expect("tempdir should be created");
         let schema = json!({
@@ -1538,6 +1623,88 @@ mod tests {
             .delete_json_record("objects", "item-a")
             .await
             .expect("unknown delete should succeed"));
+    }
+
+    #[tokio::test]
+    async fn collection_table_deduplicates_created_at_schema_column() {
+        let tempdir = tempdir().expect("tempdir should be created");
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "events".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Events",
+                "type": "object",
+                "properties": {
+                    "id": {"type":"string"},
+                    "name": {"type":"string"},
+                    "created_at": {"type":"string"}
+                },
+                "required": ["name"],
+                "additionalProperties": true
+            }))
+            .expect("event schema should compile"),
+        );
+
+        let engine = StorageEngine::in_memory(schemas, tempdir.path())
+            .await
+            .expect("engine initialization should not duplicate created_at");
+        engine
+            .create_json_record(
+                "events",
+                json!({
+                    "id":"event-a",
+                    "name":"Startup",
+                    "created_at":"2026-12-18T20:00:00Z"
+                }),
+            )
+            .await
+            .expect("record should create");
+
+        let record = engine
+            .get_record("events", "event-a")
+            .await
+            .expect("record lookup should succeed")
+            .expect("record should exist");
+        assert_eq!(record["created_at"], "2026-12-18T20:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn runtime_collection_schema_registration_is_immediately_available() {
+        let (_tempdir, engine) = test_engine(false).await;
+        engine
+            .add_collection_schema(
+                "generated",
+                json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "title": "Generated",
+                    "type": "object",
+                    "properties": {
+                        "name": {"type":"string"},
+                        "api_url": {"type":"string"}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": true
+                }),
+            )
+            .await
+            .expect("runtime collection should register");
+
+        let created = engine
+            .create_json_record(
+                "generated",
+                json!({"name":"First generated item","api_url":"https://example.com/docs"}),
+            )
+            .await
+            .expect("runtime collection should accept records");
+        assert_eq!(created["name"], "First generated item");
+
+        let records = engine
+            .list_records("generated")
+            .await
+            .expect("runtime collection should be listable");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["api_url"], "https://example.com/docs");
     }
 
     #[tokio::test]

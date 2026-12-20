@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -29,7 +30,7 @@ pub struct ExplorerCatalogSnapshot {
 #[derive(Clone)]
 pub struct ExplorerState {
     storage: StorageEngine,
-    snapshot: ExplorerCatalogSnapshot,
+    snapshot: Arc<RwLock<ExplorerCatalogSnapshot>>,
 }
 
 impl ExplorerState {
@@ -108,17 +109,74 @@ impl ExplorerState {
             tables,
         };
 
-        Ok(Self { storage, snapshot })
+        Ok(Self {
+            storage,
+            snapshot: Arc::new(RwLock::new(snapshot)),
+        })
     }
 
     pub fn storage(&self) -> StorageEngine {
         self.storage.clone()
     }
 
+    pub async fn reload_collection(
+        &self,
+        config_dir: &Path,
+        relative_path: &str,
+    ) -> Result<(), String> {
+        let schema_file = resolve_path(config_dir, Path::new(relative_path));
+        let schema_name = schema_table_name(&schema_file);
+        let schema_json = std::fs::read_to_string(&schema_file).map_err(|error| error.to_string())?;
+        let mut schema_value: serde_json::Value =
+            serde_json::from_str(&schema_json).map_err(|error| error.to_string())?;
+        if let serde_json::Value::Object(map) = &mut schema_value {
+            map.entry("x-file-upload".to_string())
+                .or_insert(serde_json::Value::Bool(true));
+        }
+        self.storage
+            .add_collection_schema(&schema_name, schema_value.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let title = schema_value
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(schema_name.as_str())
+            .to_string();
+        let columns = schema_value
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .map(|properties| properties.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_else(|| vec!["id".to_string(), "name".to_string()]);
+        let table = ExplorerSnapshot {
+            schema_name: schema_name.clone(),
+            title,
+            columns,
+            rows: Vec::new(),
+        };
+        let refreshed = build_storage_snapshot(&self.storage, &table)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let mut catalog = self.snapshot.write().expect("explorer snapshot should lock");
+        if let Some(existing) = catalog
+            .tables
+            .iter_mut()
+            .find(|existing| existing.schema_name == schema_name)
+        {
+            *existing = refreshed;
+        } else {
+            catalog.tables.push(refreshed);
+        }
+        catalog.active_table = schema_name;
+        Ok(())
+    }
+
     pub async fn snapshot(&self) -> ExplorerCatalogSnapshot {
         let mut tables = Vec::new();
+        let catalog = self.snapshot.read().expect("explorer snapshot should lock").clone();
 
-        for table in &self.snapshot.tables {
+        for table in &catalog.tables {
             let refreshed = build_storage_snapshot(&self.storage, table)
                 .await
                 .expect("explorer snapshot should be queryable");
@@ -127,7 +185,7 @@ impl ExplorerState {
         }
 
         ExplorerCatalogSnapshot {
-            active_table: self.snapshot.active_table.clone(),
+            active_table: catalog.active_table.clone(),
             tables,
         }
     }

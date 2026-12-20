@@ -10,7 +10,8 @@ use api_basement::app_packs;
 use api_basement::auth::AuthManager;
 use api_basement::auth::AppToken;
 use api_basement::config::AppConfig;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PairingSnapshot {
@@ -20,6 +21,46 @@ pub struct PairingSnapshot {
     pub qr_svg: String,
     pub server_url: String,
     pub app_tokens: Vec<AppToken>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AiConfig {
+    pub provider: String,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "openai".to_string(),
+            api_key: String::new(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AiSnapshot {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_configured: bool,
+    pub models: Vec<String>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AiChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AiChatResponse {
+    pub reply: String,
 }
 
 #[tauri::command]
@@ -77,6 +118,417 @@ pub async fn settings_pick_storage_directory() -> Result<Option<String>, String>
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+fn ai_config_path(root: &Path) -> PathBuf {
+    root.join(".cloud-shell/ai.json")
+}
+
+fn read_ai_config(root: &Path) -> Result<AiConfig, String> {
+    let path = ai_config_path(root);
+    if !path.exists() {
+        return Ok(AiConfig::default());
+    }
+    let contents = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    serde_json::from_str(&contents).map_err(|error| error.to_string())
+}
+
+fn write_ai_config(root: &Path, config: &AiConfig) -> Result<(), String> {
+    let path = ai_config_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(config).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn normalized_provider_base_url(provider: &str, base_url: &str) -> String {
+    match provider {
+        "anthropic" => "https://api.anthropic.com".to_string(),
+        "ollama" => base_url.trim_end_matches('/').to_string(),
+        "openai-compatible" => base_url.trim_end_matches('/').to_string(),
+        _ => "https://api.openai.com/v1".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn ai_snapshot(state: State<'_, SettingsState>) -> Result<AiSnapshot, String> {
+    let root = state.project_root();
+    let config = read_ai_config(root)?;
+    let models = fetch_ai_models(&config).await.unwrap_or_default();
+    let status = if models.is_empty() {
+        if config.provider == "ollama" {
+            "No Ollama models available. Start Ollama or add a model.".to_string()
+        } else if config.api_key.trim().is_empty() {
+            "API key is required to discover models.".to_string()
+        } else {
+            "No models were returned by this provider.".to_string()
+        }
+    } else {
+        format!("{} model(s) available.", models.len())
+    };
+
+    Ok(AiSnapshot {
+        provider: config.provider,
+        base_url: config.base_url,
+        model: config.model,
+        api_key_configured: !config.api_key.trim().is_empty(),
+        models,
+        status,
+    })
+}
+
+#[tauri::command]
+pub async fn ai_save_config(
+    state: State<'_, SettingsState>,
+    provider: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+) -> Result<AiSnapshot, String> {
+    let root = state.project_root();
+    let mut existing = read_ai_config(root)?;
+    let api_key = if api_key.trim().is_empty() {
+        existing.api_key
+    } else {
+        api_key
+    };
+    let base_url = normalized_provider_base_url(&provider, &base_url);
+    let config = AiConfig {
+        provider: provider.clone(),
+        api_key,
+        base_url: base_url.clone(),
+        model,
+    };
+    write_ai_config(root, &config)?;
+    existing = config;
+
+    let models = fetch_ai_models(&existing).await.unwrap_or_default();
+    let status = if models.is_empty() {
+        if provider == "ollama" {
+            "No Ollama models available. Start Ollama or add a model.".to_string()
+        } else if existing.api_key.trim().is_empty() {
+            "API key is required to discover models.".to_string()
+        } else {
+            "No models were returned by this provider.".to_string()
+        }
+    } else {
+        format!("{} model(s) available.", models.len())
+    };
+
+    Ok(AiSnapshot {
+        provider,
+        base_url,
+        model: existing.model,
+        api_key_configured: !existing.api_key.trim().is_empty(),
+        models,
+        status,
+    })
+}
+
+async fn fetch_ai_models(config: &AiConfig) -> Result<Vec<String>, String> {
+    let client = reqwest::Client::new();
+    match config.provider.as_str() {
+        "ollama" => {
+            let url = format!("{}/api/tags", config.base_url.trim_end_matches('/'));
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let value: Value = response.json().await.map_err(|error| error.to_string())?;
+            Ok(value
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|model| model.get("name").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        "anthropic" => {
+            if config.api_key.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let response = client
+                .get("https://api.anthropic.com/v1/models")
+                .header("x-api-key", &config.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let value: Value = response.json().await.map_err(|error| error.to_string())?;
+            Ok(value
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|model| model.get("id").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        "openai" | "openai-compatible" => {
+            if config.api_key.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let url = format!("{}/models", config.base_url.trim_end_matches('/'));
+            let response = client
+                .get(url)
+                .bearer_auth(&config.api_key)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let value: Value = response.json().await.map_err(|error| error.to_string())?;
+            Ok(value
+                .get("data")
+                .and_then(Value::as_array)
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(|model| model.get("id").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+pub async fn ai_chat(
+    state: State<'_, SettingsState>,
+    messages: Vec<AiChatMessage>,
+) -> Result<AiChatResponse, String> {
+    let root = state.project_root();
+    let config = read_ai_config(root)?;
+    if config.model.trim().is_empty() {
+        return Err("Select an AI model first.".to_string());
+    }
+    if config.provider != "ollama" && config.api_key.trim().is_empty() {
+        return Err("Add an API key for the selected provider.".to_string());
+    }
+
+    let mut documentation = String::new();
+    for message in messages.iter().rev() {
+        if message.role != "user" {
+            continue;
+        }
+        for token in message.content.split_whitespace().take(80) {
+            let candidate = token.trim_matches(|character: char| {
+                matches!(character, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';')
+            });
+            if !candidate.starts_with("http://") && !candidate.starts_with("https://") {
+                continue;
+            }
+            let client = reqwest::Client::new();
+            if let Ok(response) = client.get(candidate).send().await {
+                if let Ok(text) = response.text().await {
+                    let snippet: String = text.chars().take(100_000).collect();
+                    documentation.push_str(&format!("\n\nDOCUMENTATION FROM {candidate}:\n{snippet}"));
+                }
+            }
+        }
+        break;
+    }
+
+    let mut app_context = String::new();
+    if let Ok(contents) = std::fs::read_to_string(root.join("cloud.config.json")) {
+        app_context.push_str(&format!("\ncloud.config.json:\n{contents}"));
+    }
+    if let Ok(readme) = std::fs::read_to_string(root.join("README.md")) {
+        app_context.push_str(&format!("\nREADME.md:\n{}", readme.chars().take(20_000).collect::<String>()));
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join("schemas")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+                if let Ok(contents) = std::fs::read_to_string(&path) {
+                    app_context.push_str(&format!(
+                        "\nSCHEMA {}:\n{}",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        contents
+                    ));
+                }
+            }
+        }
+    }
+
+    let system = format!(
+        "You are the api_basement no-code setup assistant. Help the user style the app, design JSON Schemas, choose App Packs, and understand what api_basement can and cannot do. Keep responses practical and local-first. When designing a schema, inspect the user's use case and API documentation, then return a proposed complete JSON Schema in a single fenced ```json block. Include stable id/name fields only when useful, preserve unknown future fields with additionalProperties=true unless the user asks for strict validation, and use clear type/formats. Explain assumptions briefly and ask a focused clarifying question before proposing if key fields or relationships are unclear. Never invent API routes or features that are not supported. The user will accept or deny each proposal in the interface; do not claim a schema is applied. Use the app context below.{}\n{}",
+        app_context,
+        documentation
+    );
+
+    let reply = match config.provider.as_str() {
+        "anthropic" => ai_chat_anthropic(&config, &system, &messages).await?,
+        "ollama" => ai_chat_ollama(&config, &system, &messages).await?,
+        "openai" | "openai-compatible" => ai_chat_openai(&config, &system, &messages).await?,
+        _ => return Err("Unknown AI provider.".to_string()),
+    };
+    Ok(AiChatResponse { reply })
+}
+
+async fn ai_chat_openai(
+    config: &AiConfig,
+    system: &str,
+    messages: &[AiChatMessage],
+) -> Result<String, String> {
+    let mut request_messages = vec![serde_json::json!({"role":"system","content":system})];
+    for message in messages {
+        if message.role == "user" || message.role == "assistant" {
+            request_messages.push(serde_json::json!({
+                "role": message.role,
+                "content": message.content
+            }));
+        }
+    }
+    let response = reqwest::Client::new()
+        .post(format!("{}/chat/completions", config.base_url.trim_end_matches('/')))
+        .bearer_auth(&config.api_key)
+        .json(&serde_json::json!({
+            "model": config.model,
+            "messages": request_messages,
+            "temperature": 0.2
+        }))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("AI provider returned {}.", response.status()));
+    }
+    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+    Ok(value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("No response was returned.")
+        .to_string())
+}
+
+async fn ai_chat_anthropic(
+    config: &AiConfig,
+    system: &str,
+    messages: &[AiChatMessage],
+) -> Result<String, String> {
+    let request_messages: Vec<Value> = messages
+        .iter()
+        .filter(|message| message.role == "user" || message.role == "assistant")
+        .map(|message| serde_json::json!({"role":message.role,"content":message.content}))
+        .collect();
+    let response = reqwest::Client::new()
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", &config.api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": config.model,
+            "max_tokens": 4096,
+            "system": system,
+            "messages": request_messages
+        }))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("AI provider returned {}.", response.status()));
+    }
+    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+    Ok(value
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .next()
+        })
+        .unwrap_or("No response was returned.")
+        .to_string())
+}
+
+async fn ai_chat_ollama(
+    config: &AiConfig,
+    system: &str,
+    messages: &[AiChatMessage],
+) -> Result<String, String> {
+    let mut request_messages = vec![serde_json::json!({"role":"system","content":system})];
+    for message in messages {
+        if message.role == "user" || message.role == "assistant" {
+            request_messages.push(serde_json::json!({
+                "role": message.role,
+                "content": message.content
+            }));
+        }
+    }
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/chat", config.base_url.trim_end_matches('/')))
+        .json(&serde_json::json!({
+            "model": config.model,
+            "messages": request_messages,
+            "stream": false
+        }))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("AI provider returned {}.", response.status()));
+    }
+    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+    Ok(value
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("No response was returned.")
+        .to_string())
+}
+
+#[tauri::command]
+pub async fn ai_apply_suggested_schema(
+    state: State<'_, SettingsState>,
+    explorer: State<'_, ExplorerState>,
+    name: String,
+    schema_json: String,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Schema name cannot be empty".to_string());
+    }
+    let value: Value =
+        serde_json::from_str(&schema_json).map_err(|error| error.to_string())?;
+    if value.get("type").and_then(Value::as_str) != Some("object") {
+        return Err("Suggested schema must be a JSON object schema.".to_string());
+    }
+    if value.get("properties").and_then(Value::as_object).is_none() {
+        return Err("Suggested schema must define a properties object.".to_string());
+    }
+    let file_name = schema_file_name(name)?;
+    let relative_path = format!("schemas/{file_name}");
+    let absolute_path = resolve_relative_path(state.project_root(), &relative_path)?;
+    if let Some(parent) = absolute_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    backup_schema_file(state.project_root(), &relative_path, &absolute_path)?;
+    std::fs::write(
+        &absolute_path,
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    update_schema_paths(&state, |paths| {
+        if !paths.iter().any(|path| path == &relative_path) {
+            paths.push(relative_path.clone());
+        }
+    })?;
+    explorer
+        .reload_collection(state.project_root(), &relative_path)
+        .await?;
+    Ok(relative_path)
 }
 
 #[tauri::command]
@@ -731,7 +1183,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("api-basement-app-pack-{unique}"))
+        let root = std::env::temp_dir().join(format!("api-basement-app-pack-{unique}"));
+        let _ = std::fs::remove_dir_all(&root);
+        root
     }
 
     fn prepare_test_app_pack(root: &Path) {

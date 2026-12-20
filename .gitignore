@@ -36,7 +36,6 @@ styles/custom.css
 # Build output
 target/
 dist/
-frontend-dist/
 build/
 
 # Python cache used by project scripts

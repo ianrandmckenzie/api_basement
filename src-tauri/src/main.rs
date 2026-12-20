@@ -93,6 +93,11 @@ fn main() {
             let daemon_config_dir = config_dir.clone();
             let daemon_state = dashboard_state.clone();
             let daemon_storage = explorer_state.storage();
+            daemon_state.update(|snapshot| {
+                snapshot.daemon_status = "starting".to_string();
+                snapshot.storage_status = "ready".to_string();
+                snapshot.explorer_status = "ready".to_string();
+            });
             tauri::async_runtime::spawn(async move {
                 daemon_state.update(|snapshot| {
                     snapshot.daemon_status = "running".to_string();
@@ -210,6 +215,10 @@ fn main() {
             commands::auth_reissue_pairing_token,
             commands::auth_issue_app_token,
             commands::auth_revoke_app_token,
+            commands::ai_snapshot,
+            commands::ai_save_config,
+            commands::ai_chat,
+            commands::ai_apply_suggested_schema,
         ])
         .run(tauri::generate_context!())
         .expect("error while running api_basement Desktop");

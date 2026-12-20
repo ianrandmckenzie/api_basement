@@ -992,18 +992,15 @@ async fn seed_demo_data(pool: &SqlitePool, config: &AppConfig) -> Result<(), Ser
 
     for table_name in table_names {
         let table_name_sql = quoted_identifier(&table_name);
-        sqlx::query(&format!(
-            r#"
-            CREATE TABLE IF NOT EXISTS {table_name_sql} (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            "#
-        ))
-        .execute(pool)
-        .await
-        .map_err(|source| ServerError::SqlitePool { source })?;
+        let table_exists: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1")
+                .bind(&table_name)
+                .fetch_one(pool)
+                .await
+                .map_err(|source| ServerError::SqlitePool { source })?;
+        if table_exists.0 == 0 {
+            continue;
+        }
 
         let existing_count: (i64,) =
             sqlx::query_as(&format!("SELECT COUNT(*) FROM {table_name_sql}"))
@@ -1012,14 +1009,25 @@ async fn seed_demo_data(pool: &SqlitePool, config: &AppConfig) -> Result<(), Ser
                 .map_err(|source| ServerError::SqlitePool { source })?;
 
         if existing_count.0 == 0 {
-            sqlx::query(&format!(
-                "INSERT INTO {table_name_sql} (id, name) VALUES (?1, ?2)"
-            ))
-            .bind("001")
-            .bind("Recent Object")
-            .execute(pool)
-            .await
-            .map_err(|source| ServerError::SqlitePool { source })?;
+            let table_columns = sqlx::query(&format!("PRAGMA table_info({table_name_sql})"))
+                .fetch_all(pool)
+                .await
+                .map_err(|source| ServerError::SqlitePool { source })?;
+            let column_names = table_columns
+                .iter()
+                .filter_map(|row| row.try_get::<String, _>("name").ok())
+                .collect::<std::collections::BTreeSet<_>>();
+            let has_name = column_names.contains("name");
+            if has_name {
+                sqlx::query(&format!(
+                    "INSERT INTO {table_name_sql} (id, name) VALUES (?1, ?2)"
+                ))
+                .bind("001")
+                .bind("Recent Object")
+                .execute(pool)
+                .await
+                .map_err(|source| ServerError::SqlitePool { source })?;
+            }
         }
     }
 
@@ -1494,6 +1502,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seed_demo_data_skips_tables_without_name() {
+        let tempdir = tempdir().expect("tempdir should create");
+        let storage = StorageEngine::in_memory(HashMap::new(), tempdir.path())
+            .await
+            .expect("storage should initialize");
+        sqlx::query(
+            r#"
+            CREATE TABLE generated (
+                id TEXT PRIMARY KEY,
+                bio TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            "#,
+        )
+        .execute(storage.pool())
+        .await
+        .expect("generated table should create");
+        let mut config = test_config(vec![], vec![]);
+        config.schema_paths = vec!["schemas/generated.schema.json".into()];
+
+        seed_demo_data(storage.pool(), &config)
+            .await
+            .expect("seed demo data should tolerate no name column");
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM generated")
+            .fetch_one(storage.pool())
+            .await
+            .expect("generated table should remain queryable");
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn custom_endpoint_returns_rows_from_sqlite() {
         let config = AppConfig {
             branding: crate::config::Branding {
@@ -1518,6 +1557,18 @@ mod tests {
         };
 
         let storage = test_storage_engine().await;
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS tracks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            "#,
+        )
+        .execute(storage.pool())
+        .await
+        .expect("tracks table should create");
 
         seed_demo_data(storage.pool(), &config)
             .await

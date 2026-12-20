@@ -16,3 +16,4 @@ sysinfo = "0.37"
 tauri = { version = "2", features = ["tray-icon"] }
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "time"] }
 rfd = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
