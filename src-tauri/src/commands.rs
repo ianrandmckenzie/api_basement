@@ -110,10 +110,20 @@ pub fn settings_snapshot(state: State<'_, SettingsState>) -> SettingsSnapshot {
 
 #[tauri::command]
 pub async fn settings_pick_storage_directory() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
+    pick_storage_directory_with(|| {
         rfd::FileDialog::new()
             .set_title("Choose storage directory")
             .pick_folder()
+    })
+    .await
+}
+
+async fn pick_storage_directory_with<F>(picker: F) -> Result<Option<String>, String>
+where
+    F: FnOnce() -> Option<PathBuf> + Send + 'static,
+{
+    tokio::task::spawn_blocking(|| {
+        picker()
             .map(|path| path.to_string_lossy().to_string())
     })
     .await
@@ -1326,6 +1336,7 @@ fn schema_title_from_name(schema_name: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tauri::Manager;
 
     static TEST_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1382,6 +1393,72 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    fn prepare_workspace(root: &Path) -> SettingsState {
+        std::fs::create_dir_all(root.join("styles")).unwrap();
+        std::fs::create_dir_all(root.join("schemas")).unwrap();
+        std::fs::write(
+            root.join("styles/custom.css"),
+            ":root { --accent: #0ea5e9; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("cloud.config.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "branding":{"name":"Test App","primary_color":"#0ea5e9","logo_path":"assets/logo.svg"},
+                "custom_css_path":"styles/custom.css",
+                "schema_paths":[],
+                "custom_endpoints":[],
+                "app_packs":[],
+                "compatibility_routes":[],
+                "cors_origins":[],
+                "tunnel":{"mode":"lan","domain":"localhost","subdomain":"test"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = AppConfig::load(&root.join("cloud.config.json")).unwrap();
+        SettingsState::new(root.to_path_buf(), &config, true)
+    }
+
+    fn dashboard_state(root: &Path) -> DashboardState {
+        DashboardState::new(
+            "Test App".to_string(),
+            "#0ea5e9".to_string(),
+            root.join("styles/custom.css"),
+            "fallback".to_string(),
+        )
+    }
+
+    async fn explorer_state(root: &Path) -> ExplorerState {
+        std::fs::write(
+            root.join("schemas/items.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "title":"Items",
+                "type":"object",
+                "properties":{
+                    "id":{"type":"string"},
+                    "name":{"type":"string"}
+                },
+                "required":["name"],
+                "additionalProperties":true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config_path = root.join("cloud.config.json");
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        value["schema_paths"] = serde_json::json!(["schemas/items.schema.json"]);
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&value).unwrap(),
+        )
+        .unwrap();
+        ExplorerState::initialize(AppConfig::load(&config_path).unwrap(), root.to_path_buf())
+            .await
+            .unwrap()
     }
 
     #[test]
@@ -1776,5 +1853,381 @@ mod tests {
         assert_eq!(config["compatibility_routes"].as_array().unwrap().len(), 3);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dashboard_and_settings_snapshot_commands_use_managed_state() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let dashboard = dashboard_state(&root);
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .manage(dashboard)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        let dashboard = dashboard_snapshot(app.state::<DashboardState>());
+        assert_eq!(dashboard.brand_name, "Test App");
+        assert_eq!(dashboard.custom_css, ":root { --accent: #0ea5e9; }\n");
+        let settings = settings_snapshot(app.state::<SettingsState>());
+        assert!(settings.onboarding_required);
+        assert_eq!(settings.cloud_config_path, "cloud.config.json");
+    }
+
+    #[tokio::test]
+    async fn explorer_commands_execute_crud_against_temporary_database() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let explorer = explorer_state(&root).await;
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .manage(explorer)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        data_explorer_create_record(
+            app.state::<ExplorerState>(),
+            "items".to_string(),
+            [("name".to_string(), "Created".to_string())].into(),
+        )
+        .await
+        .unwrap();
+        let initial = data_explorer_snapshot(app.state::<ExplorerState>())
+            .await
+            .unwrap();
+        let id = initial.tables[0].rows[0].values["id"].clone();
+
+        data_explorer_update_record(
+            app.state::<ExplorerState>(),
+            "items".to_string(),
+            id.clone(),
+            [
+                ("id".to_string(), id.clone()),
+                ("name".to_string(), "Updated".to_string()),
+            ]
+            .into(),
+        )
+        .await
+        .unwrap();
+        let updated = data_explorer_snapshot(app.state::<ExplorerState>())
+            .await
+            .unwrap();
+        assert_eq!(updated.tables[0].rows[0].values["name"], "Updated");
+
+        data_explorer_delete_record(
+            app.state::<ExplorerState>(),
+            "items".to_string(),
+            id,
+        )
+        .await
+        .unwrap();
+        assert!(data_explorer_snapshot(app.state::<ExplorerState>())
+            .await
+            .unwrap()
+            .tables[0]
+            .rows
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_commands_read_write_and_manage_schemas() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<SettingsState>();
+
+        settings_write_file(
+            state.clone(),
+            "notes.txt".to_string(),
+            "hello".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            settings_read_file(state.clone(), "notes.txt".to_string())
+                .await
+                .unwrap(),
+            "hello"
+        );
+
+        let relative =
+            settings_create_schema(state.clone(), "Team Tasks".to_string())
+                .await
+                .unwrap();
+        assert_eq!(relative, "schemas/team_tasks.schema.json");
+        assert!(state.snapshot().schema_paths.contains(&relative));
+        assert_eq!(
+            settings_create_schema(state.clone(), "Team Tasks".to_string())
+                .await
+                .unwrap_err(),
+            "schema 'schemas/team_tasks.schema.json' already exists"
+        );
+
+        std::fs::write(
+            root.join("schemas/team_tasks.schema.json"),
+            r#"{"title":"Changed"}"#,
+        )
+        .unwrap();
+        settings_delete_schema(state.clone(), relative.clone())
+            .await
+            .unwrap();
+        let restored = settings_restore_schema_version(state.clone(), relative.clone())
+            .await
+            .unwrap();
+        assert!(restored.contains("restored"));
+        assert!(root.join(&relative).exists());
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("cloud.config.json")).unwrap())
+                .unwrap();
+        assert!(config["schema_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|path| path.as_str() != Some(relative.as_str())));
+    }
+
+    #[tokio::test]
+    async fn app_pack_and_onboarding_commands_update_workspace() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        prepare_test_app_pack(&root);
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<SettingsState>();
+
+        let packs = settings_list_app_packs(state.clone()).await.unwrap();
+        assert_eq!(packs[0].id, "fixture");
+        let created = settings_install_app_pack(state.clone(), "fixture".to_string())
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 2);
+
+        settings_complete_onboarding(
+            state.clone(),
+            "  Onboarded  ".to_string(),
+            "#123456".to_string(),
+            ".data".to_string(),
+            vec!["fixture".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(!state.snapshot().onboarding_required);
+        assert!(root.join(".data").is_dir());
+        assert!(root.join(".cloud-shell/onboarding.json").is_file());
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("cloud.config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["branding"]["name"], "Onboarded");
+        assert_eq!(config["storage_dir"], ".data");
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_commands_round_trip_changes() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<SettingsState>();
+
+        let snapshot_path = settings_export_workspace_snapshot(state.clone())
+            .await
+            .unwrap();
+        assert!(snapshot_path.starts_with(".cloud-shell/backups/"));
+        std::fs::write(
+            root.join("styles/custom.css"),
+            ":root { --accent: #ffffff; }",
+        )
+        .unwrap();
+        settings_restore_workspace_snapshot(state, snapshot_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("styles/custom.css")).unwrap(),
+            ":root { --accent: #0ea5e9; }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_commands_issue_list_revoke_and_rotate_tokens() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<SettingsState>();
+
+        let pairing = auth_pairing_snapshot(state.clone()).await.unwrap();
+        assert!(pairing.setup_token.starts_with("cloud-shell://pair?token="));
+        assert!(pairing.qr_svg.contains("<svg"));
+        assert!(pairing.app_tokens.is_empty());
+
+        let issued =
+            auth_issue_app_token(state.clone(), "  Test Phone  ".to_string())
+                .await
+                .unwrap();
+        assert_eq!(issued.app_tokens.len(), 1);
+        let token_id = issued.app_tokens[0].id.clone();
+        let revoked = auth_revoke_app_token(state.clone(), token_id)
+            .await
+            .unwrap();
+        assert!(revoked.app_tokens[0].revoked);
+        assert_eq!(
+            auth_issue_app_token(state.clone(), "   ".to_string())
+                .await
+                .unwrap_err(),
+            "App name cannot be empty"
+        );
+
+        let reissued = auth_reissue_pairing_token(state).await.unwrap();
+        assert!(reissued
+            .status
+            .contains("old tokens are invalidated"));
+    }
+
+    #[tokio::test]
+    async fn tunnel_commands_snapshot_and_apply_preset() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let dashboard = dashboard_state(&root);
+        let runtime = TunnelRuntimeState::new("127.0.0.1:3015".parse().unwrap());
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .manage(dashboard)
+            .manage(runtime)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        let initial = tunnel_preset_snapshot(
+            app.state::<SettingsState>(),
+            app.state::<DashboardState>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial.mode, "lan");
+        assert_eq!(initial.status, "starting");
+
+        let applied = tunnel_apply_preset(
+            app.state::<SettingsState>(),
+            app.state::<DashboardState>(),
+            app.state::<TunnelRuntimeState>(),
+            " tailscale ".to_string(),
+            Some(" device.tailnet.ts.net ".to_string()),
+            Some("ignored".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.mode, "tailscale");
+        assert_eq!(
+            applied.tailscale_hostname.as_deref(),
+            Some("device.tailnet.ts.net")
+        );
+        assert!(applied.cloudflared_token_configured);
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("cloud.config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["tunnel"]["mode"], "tailscale");
+
+        assert_eq!(
+            tunnel_apply_preset(
+                app.state::<SettingsState>(),
+                app.state::<DashboardState>(),
+                app.state::<TunnelRuntimeState>(),
+                "unknown".to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err(),
+            "Unknown tunnel preset"
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_commands_snapshot_save_preflight_and_apply_schema() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let explorer = explorer_state(&root).await;
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .manage(explorer)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<SettingsState>();
+
+        let initial = ai_snapshot(state.clone()).await.unwrap();
+        assert_eq!(initial.provider, "openai");
+        assert_eq!(initial.status, "API key is required to discover models.");
+        let saved = ai_save_config(
+            state.clone(),
+            "openai-compatible".to_string(),
+            "http://127.0.0.1:9/v1/".to_string(),
+            "".to_string(),
+            "local-model".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.base_url, "http://127.0.0.1:9/v1");
+        assert!(!saved.api_key_configured);
+
+        assert_eq!(
+            ai_chat(
+                state.clone(),
+                vec![AiChatMessage {
+                    role: "user".to_string(),
+                    content: "Hello".to_string(),
+                }],
+            )
+            .await
+            .unwrap_err(),
+            "Add an API key for the selected provider."
+        );
+
+        let relative = ai_apply_suggested_schema(
+            state,
+            app.state::<ExplorerState>(),
+            "Generated Notes".to_string(),
+            serde_json::to_string(&serde_json::json!({
+                "title":"Generated Notes",
+                "type":"object",
+                "properties":{"id":{"type":"string"},"name":{"type":"string"}},
+                "required":["name"],
+                "additionalProperties":true
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relative, "schemas/generated_notes.schema.json");
+        assert!(app
+            .state::<ExplorerState>()
+            .snapshot()
+            .await
+            .tables
+            .iter()
+            .any(|table| table.schema_name == "generated_notes"));
+    }
+
+    #[tokio::test]
+    async fn storage_picker_adapter_returns_selected_path_or_none() {
+        let selected = PathBuf::from("/tmp/selected-storage");
+        assert_eq!(
+            pick_storage_directory_with(move || Some(selected))
+                .await
+                .unwrap()
+                .unwrap(),
+            "/tmp/selected-storage"
+        );
+        assert!(pick_storage_directory_with(|| None)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
