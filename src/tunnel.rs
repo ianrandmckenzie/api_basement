@@ -175,11 +175,23 @@ impl TunnelBackend for LanTunnelBackend {
 #[derive(Clone)]
 pub struct TailscaleTunnelBackend {
     hostname: Option<String>,
+    command: String,
 }
 
 impl TailscaleTunnelBackend {
     pub fn new(hostname: Option<String>) -> Self {
-        Self { hostname }
+        Self {
+            hostname,
+            command: "tailscale".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_command(hostname: Option<String>, command: impl Into<String>) -> Self {
+        Self {
+            hostname,
+            command: command.into(),
+        }
     }
 }
 
@@ -206,7 +218,7 @@ impl TunnelBackend for TailscaleTunnelBackend {
             ));
         }
 
-        match TokioCommand::new("tailscale")
+        match TokioCommand::new(&self.command)
             .args(["ip", "-4"])
             .stdin(Stdio::null())
             .output()
@@ -230,7 +242,8 @@ impl TunnelBackend for TailscaleTunnelBackend {
             }
             Err(error) => {
                 return Err(TunnelError::Transient(format!(
-                    "failed to run tailscale: {error}"
+                    "failed to run {}: {error}",
+                    self.command
                 )));
             }
         }
@@ -694,5 +707,192 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lan_and_hostname_backends_produce_expected_connections() {
+        let config = TunnelConfig {
+            local_port: 4321,
+            proxy_domain: "example.com".to_string(),
+            subdomain: "local".to_string(),
+            reconnect_base_delay: Duration::from_millis(1),
+            reconnect_max_delay: Duration::from_millis(5),
+        };
+
+        let lan = LanTunnelBackend
+            .connect(&config, 0)
+            .await
+            .expect("LAN connection should succeed");
+        assert_eq!(lan.status.backend_label, "lan");
+        assert!(lan
+            .status
+            .external_url
+            .as_deref()
+            .expect("LAN URL should exist")
+            .ends_with(":4321"));
+        assert!(lan.status.details.starts_with("LAN address:"));
+
+        let tailscale = TailscaleTunnelBackend::new(Some("device.example.ts.net".to_string()))
+            .connect(&config, 0)
+            .await
+            .expect("configured Tailscale hostname should succeed");
+        assert_eq!(
+            tailscale.status.external_url.as_deref(),
+            Some("http://device.example.ts.net:4321")
+        );
+        assert_eq!(
+            tailscale.status.details,
+            "Tailscale hostname: device.example.ts.net"
+        );
+    }
+
+    #[test]
+    fn cloudflared_selection_builds_token_or_url_arguments() {
+        let make_config = |token: Option<&str>, args: Vec<&str>| AppConfig {
+            branding: Branding {
+                name: "Test".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: Vec::new(),
+            storage_dir: None,
+            custom_endpoints: Vec::new(),
+            cors_origins: Vec::new(),
+            app_packs: Vec::new(),
+            compatibility_routes: Vec::new(),
+            tunnel: TunnelSettings {
+                mode: Some("cloudflared".to_string()),
+                cloudflared_token: token.map(str::to_string),
+                args: args.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            },
+        };
+
+        match TunnelBackendSelection::from_config(&make_config(Some("secret"), vec!["ignored"])) {
+            TunnelBackendSelection::Command(backend) => {
+                assert_eq!(
+                    backend.args,
+                    vec!["tunnel", "--no-autoupdate", "run", "--token", "secret"]
+                );
+            }
+            _ => panic!("cloudflared should select command backend"),
+        }
+        match TunnelBackendSelection::from_config(&make_config(None, Vec::new())) {
+            TunnelBackendSelection::Command(backend) => {
+                assert_eq!(
+                    backend.args,
+                    vec![
+                        "tunnel",
+                        "--url",
+                        "http://127.0.0.1:{CLOUD_SHELL_LOCAL_PORT}"
+                    ]
+                );
+            }
+            _ => panic!("cloudflared should select command backend"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_tunnel_command_surfaces_failed_status_and_shuts_down() {
+        let command =
+            CommandTunnelBackend::new("definitely-missing-api-basement-command", Vec::new());
+        let connection_error = command
+            .connect(
+                &TunnelConfig {
+                    local_port: 3000,
+                    proxy_domain: "example.com".to_string(),
+                    subdomain: "local".to_string(),
+                    reconnect_base_delay: Duration::from_millis(1),
+                    reconnect_max_delay: Duration::from_millis(5),
+                },
+                0,
+            )
+            .await
+            .err()
+            .expect("missing command should fail");
+        assert!(connection_error.to_string().contains("failed to launch"));
+
+        let handle = spawn(
+            ScriptedTunnelBackend::new(VecDeque::from([Err(TunnelError::Transient(
+                "expected failure".to_string(),
+            ))])),
+            TunnelConfig {
+                local_port: 3000,
+                proxy_domain: "example.com".to_string(),
+                subdomain: "local".to_string(),
+                reconnect_base_delay: Duration::from_millis(50),
+                reconnect_max_delay: Duration::from_millis(50),
+            },
+        );
+        let mut updates = handle.subscribe();
+        updates.changed().await.unwrap();
+        assert_eq!(updates.borrow().as_ref().unwrap().state, "failed");
+        assert_eq!(
+            updates.borrow().as_ref().unwrap().details,
+            "expected failure"
+        );
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn backoff_delay_caps_attempt_growth() {
+        let config = TunnelConfig {
+            local_port: 3000,
+            proxy_domain: "example.com".to_string(),
+            subdomain: "local".to_string(),
+            reconnect_base_delay: Duration::from_millis(10),
+            reconnect_max_delay: Duration::from_millis(25),
+        };
+
+        assert_eq!(backoff_delay(&config, 0), Duration::from_millis(10));
+        assert_eq!(backoff_delay(&config, 1), Duration::from_millis(20));
+        assert_eq!(backoff_delay(&config, 2), Duration::from_millis(25));
+        assert_eq!(backoff_delay(&config, 10), Duration::from_millis(25));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tailscale_backend_uses_ipv4_output_and_reports_missing_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let command_path = tempdir.path().join("mock-tailscale");
+        std::fs::write(
+            &command_path,
+            "#!/bin/sh\n[ \"$1\" = \"ip\" ] && [ \"$2\" = \"-4\" ] || exit 2\nprintf '100.64.1.8\\n'\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&command_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&command_path, permissions).unwrap();
+        let config = TunnelConfig {
+            local_port: 4321,
+            proxy_domain: "example.com".to_string(),
+            subdomain: "local".to_string(),
+            reconnect_base_delay: Duration::from_millis(1),
+            reconnect_max_delay: Duration::from_millis(5),
+        };
+
+        let connection =
+            TailscaleTunnelBackend::with_command(None, command_path.to_string_lossy().to_string())
+                .connect(&config, 0)
+                .await
+                .unwrap();
+        assert_eq!(
+            connection.status.external_url.as_deref(),
+            Some("http://100.64.1.8:4321")
+        );
+
+        let error = TailscaleTunnelBackend::with_command(
+            None,
+            tempdir.path().join("missing-tailscale").to_string_lossy(),
+        )
+        .connect(&config, 0)
+        .await
+        .err()
+        .expect("missing tailscale executable should fail");
+        assert!(error.to_string().contains("failed to run"));
+        assert!(error.to_string().contains("missing-tailscale"));
     }
 }

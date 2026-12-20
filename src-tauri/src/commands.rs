@@ -409,7 +409,10 @@ async fn fetch_ai_models(config: &AiConfig) -> Result<Vec<String>, String> {
                 return Ok(Vec::new());
             }
             let response = client
-                .get("https://api.anthropic.com/v1/models")
+                .get(format!(
+                    "{}/v1/models",
+                    config.base_url.trim_end_matches('/')
+                ))
                 .header("x-api-key", &config.api_key)
                 .header("anthropic-version", "2023-06-01")
                 .send()
@@ -577,7 +580,10 @@ async fn ai_chat_anthropic(
         .map(|message| serde_json::json!({"role":message.role,"content":message.content}))
         .collect();
     let response = reqwest::Client::new()
-        .post("https://api.anthropic.com/v1/messages")
+        .post(format!(
+            "{}/v1/messages",
+            config.base_url.trim_end_matches('/')
+        ))
         .header("x-api-key", &config.api_key)
         .header("anthropic-version", "2023-06-01")
         .json(&serde_json::json!({
@@ -1337,6 +1343,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tauri::Manager;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     static TEST_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1459,6 +1466,58 @@ mod tests {
         ExplorerState::initialize(AppConfig::load(&config_path).unwrap(), root.to_path_buf())
             .await
             .unwrap()
+    }
+
+    async fn mock_http_server(
+        status: &str,
+        body: Value,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let expected_length = loop {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break request.len();
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end + 4]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    break header_end + 4 + content_length;
+                }
+            };
+            while request.len() < expected_length {
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        (format!("http://{address}"), task)
     }
 
     #[test]
@@ -2229,5 +2288,337 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_model_discovery_supports_all_local_mocked_providers() {
+        let (ollama_url, ollama_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"models":[{"name":"llama3"},{"name":7}]}),
+        )
+        .await;
+        let ollama = fetch_ai_models(&AiConfig {
+            provider: "ollama".to_string(),
+            api_key: String::new(),
+            base_url: format!("{ollama_url}/"),
+            model: String::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(ollama, vec!["llama3"]);
+        assert!(ollama_request.await.unwrap().starts_with("GET /api/tags "));
+
+        let (openai_url, openai_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"data":[{"id":"gpt-local"},{"id":9}]}),
+        )
+        .await;
+        let openai = fetch_ai_models(&AiConfig {
+            provider: "openai-compatible".to_string(),
+            api_key: "test-key".to_string(),
+            base_url: format!("{openai_url}/v1/"),
+            model: String::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(openai, vec!["gpt-local"]);
+        let openai_request = openai_request.await.unwrap();
+        assert!(openai_request.starts_with("GET /v1/models "));
+        assert!(openai_request.contains("authorization: Bearer test-key"));
+
+        let (anthropic_url, anthropic_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"data":[{"id":"claude-local"}]}),
+        )
+        .await;
+        let anthropic = fetch_ai_models(&AiConfig {
+            provider: "anthropic".to_string(),
+            api_key: "anthropic-key".to_string(),
+            base_url: anthropic_url,
+            model: String::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(anthropic, vec!["claude-local"]);
+        let anthropic_request = anthropic_request.await.unwrap();
+        assert!(anthropic_request.starts_with("GET /v1/models "));
+        assert!(anthropic_request.contains("x-api-key: anthropic-key"));
+        assert!(anthropic_request.contains("anthropic-version: 2023-06-01"));
+
+        assert!(fetch_ai_models(&AiConfig {
+            provider: "openai".to_string(),
+            api_key: String::new(),
+            base_url: openai_url,
+            model: String::new(),
+        })
+        .await
+        .unwrap()
+        .is_empty());
+        assert!(fetch_ai_models(&AiConfig {
+            provider: "unknown".to_string(),
+            api_key: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+        })
+        .await
+        .unwrap()
+        .is_empty());
+    }
+
+    #[tokio::test]
+    async fn ai_chat_builds_openai_anthropic_and_ollama_requests() {
+        let messages = vec![
+            AiChatMessage {
+                role: "system".to_string(),
+                content: "ignored".to_string(),
+            },
+            AiChatMessage {
+                role: "user".to_string(),
+                content: "Hello".to_string(),
+            },
+            AiChatMessage {
+                role: "assistant".to_string(),
+                content: "Hi".to_string(),
+            },
+        ];
+
+        let (openai_url, openai_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"choices":[{"message":{"content":"openai reply"}}]}),
+        )
+        .await;
+        let openai = ai_chat_openai(
+            &AiConfig {
+                provider: "openai-compatible".to_string(),
+                api_key: "openai-key".to_string(),
+                base_url: format!("{openai_url}/v1"),
+                model: "local-model".to_string(),
+            },
+            "system context",
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(openai, "openai reply");
+        let openai_request = openai_request.await.unwrap();
+        assert!(openai_request.starts_with("POST /v1/chat/completions "));
+        assert!(openai_request.contains(r#""role":"system"#));
+        assert!(openai_request.contains(r#""content":"system context"#));
+        assert!(!openai_request.contains("ignored"));
+        assert!(openai_request.contains(r#""temperature":0.2"#));
+
+        let (anthropic_url, anthropic_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"content":[{"text":"anthropic reply"}]}),
+        )
+        .await;
+        let anthropic = ai_chat_anthropic(
+            &AiConfig {
+                provider: "anthropic".to_string(),
+                api_key: "anthropic-key".to_string(),
+                base_url: anthropic_url,
+                model: "claude-test".to_string(),
+            },
+            "anthropic system",
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(anthropic, "anthropic reply");
+        let anthropic_request = anthropic_request.await.unwrap();
+        assert!(anthropic_request.starts_with("POST /v1/messages "));
+        assert!(anthropic_request.contains(r#""max_tokens":4096"#));
+        assert!(anthropic_request.contains(r#""system":"anthropic system"#));
+
+        let (ollama_url, ollama_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"message":{"content":"ollama reply"}}),
+        )
+        .await;
+        let ollama = ai_chat_ollama(
+            &AiConfig {
+                provider: "ollama".to_string(),
+                api_key: String::new(),
+                base_url: format!("{ollama_url}/"),
+                model: "llama3".to_string(),
+            },
+            "ollama system",
+            &messages,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ollama, "ollama reply");
+        let ollama_request = ollama_request.await.unwrap();
+        assert!(ollama_request.starts_with("POST /api/chat "));
+        assert!(ollama_request.contains(r#""stream":false"#));
+        assert!(ollama_request.contains(r#""role":"system"#));
+        assert!(ollama_request.contains(r#""content":"ollama system"#));
+    }
+
+    #[tokio::test]
+    async fn ai_chat_fetches_documentation_and_handles_provider_errors() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        std::fs::write(root.join("README.md"), "Local README context").unwrap();
+        let (documentation_url, documentation_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"guide":"Use the documented fields"}),
+        )
+        .await;
+        let (provider_url, provider_request) = mock_http_server(
+            "200 OK",
+            serde_json::json!({"message":{"content":"documented reply"}}),
+        )
+        .await;
+        write_ai_config(
+            &root,
+            &AiConfig {
+                provider: "ollama".to_string(),
+                api_key: String::new(),
+                base_url: provider_url,
+                model: "llama3".to_string(),
+            },
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        let reply = ai_chat(
+            app.state::<SettingsState>(),
+            vec![AiChatMessage {
+                role: "user".to_string(),
+                content: format!("Follow <{documentation_url}/guide>, please"),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.reply, "documented reply");
+        assert!(documentation_request
+            .await
+            .unwrap()
+            .starts_with("GET /guide "));
+        let provider_request = provider_request.await.unwrap();
+        assert!(provider_request.contains("Local README context"));
+        assert!(provider_request.contains("DOCUMENTATION FROM"));
+        assert!(provider_request.contains("Use the documented fields"));
+
+        let (error_url, _) = mock_http_server("500 Internal Server Error", serde_json::json!({})).await;
+        let error = ai_chat_ollama(
+            &AiConfig {
+                provider: "ollama".to_string(),
+                api_key: String::new(),
+                base_url: error_url.clone(),
+                model: "llama3".to_string(),
+            },
+            "system",
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("500 Internal Server Error"));
+
+        let (empty_url, _) =
+            mock_http_server("200 OK", serde_json::json!({"unexpected":true})).await;
+        assert_eq!(
+            ai_chat_ollama(
+                &AiConfig {
+                    provider: "ollama".to_string(),
+                    api_key: String::new(),
+                    base_url: empty_url,
+                    model: "llama3".to_string(),
+                },
+                "system",
+                &[],
+            )
+            .await
+            .unwrap(),
+            "No response was returned."
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_chat_validates_missing_model_and_provider_and_schema_payloads() {
+        let root = test_root();
+        let settings = prepare_workspace(&root);
+        let explorer = explorer_state(&root).await;
+        let app = tauri::test::mock_builder()
+            .manage(settings)
+            .manage(explorer)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<SettingsState>();
+
+        write_ai_config(
+            &root,
+            &AiConfig {
+                provider: "ollama".to_string(),
+                api_key: String::new(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                model: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ai_chat(state.clone(), Vec::new()).await.unwrap_err(),
+            "Select an AI model first."
+        );
+        write_ai_config(
+            &root,
+            &AiConfig {
+                provider: "unsupported".to_string(),
+                api_key: "key".to_string(),
+                base_url: "http://127.0.0.1:9".to_string(),
+                model: "model".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ai_chat(state.clone(), Vec::new()).await.unwrap_err(),
+            "Unknown AI provider."
+        );
+
+        assert_eq!(
+            ai_apply_suggested_schema(
+                state.clone(),
+                app.state::<ExplorerState>(),
+                " ".to_string(),
+                "{}".to_string(),
+            )
+            .await
+            .unwrap_err(),
+            "Schema name cannot be empty"
+        );
+        assert!(ai_apply_suggested_schema(
+            state.clone(),
+            app.state::<ExplorerState>(),
+            "invalid".to_string(),
+            "{not json".to_string(),
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            ai_apply_suggested_schema(
+                state.clone(),
+                app.state::<ExplorerState>(),
+                "wrong type".to_string(),
+                r#"{"type":"array","properties":{}}"#.to_string(),
+            )
+            .await
+            .unwrap_err(),
+            "Suggested schema must be a JSON object schema."
+        );
+        assert_eq!(
+            ai_apply_suggested_schema(
+                state,
+                app.state::<ExplorerState>(),
+                "missing properties".to_string(),
+                r#"{"type":"object"}"#.to_string(),
+            )
+            .await
+            .unwrap_err(),
+            "Suggested schema must define a properties object."
+        );
     }
 }
