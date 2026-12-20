@@ -1769,6 +1769,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ai_complete_routes_ollama_messages() {
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock ollama listener should bind");
+        let mock_address = mock_listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            let (mut stream, _) = mock_listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 16 * 1024];
+            let bytes = tokio::io::AsyncReadExt::read(&mut stream, &mut request)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&request[..bytes]).contains("/api/chat"));
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"message\":{\"role\":\"assistant\",\"content\":\"Mock AI reply\"}}";
+            tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let ai_tempdir = tempdir().unwrap();
+        let ai_dir = ai_tempdir.path().join(".cloud-shell");
+        std::fs::create_dir_all(&ai_dir).unwrap();
+        std::fs::write(
+            ai_dir.join("ai.json"),
+            serde_json::to_string_pretty(&json!({
+                "provider":"ollama",
+                "api_key":"",
+                "base_url":format!("http://{}", mock_address),
+                "model":"llama3.2"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut config = test_config(vec!["*".to_string()], vec![]);
+        config.schema_paths = vec!["schemas/objects.schema.json".into()];
+        let storage_tempdir = tempdir().unwrap();
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "objects".to_string(),
+            StorageEngine::collection_schema_from_value(json!({
+                "$schema":"https://json-schema.org/draft/2020-12/schema",
+                "type":"object",
+                "properties":{"name":{"type":"string"}},
+                "required":["name"],
+                "additionalProperties":true
+            }))
+            .unwrap(),
+        );
+        let storage = StorageEngine::in_memory(schemas, storage_tempdir.path())
+            .await
+            .unwrap();
+        let auth = test_auth_manager();
+        let bearer = bearer_for(&auth, &config);
+        let router =
+            build_router_with_ai_config(&config, storage, auth, Some(ai_dir.join("ai.json")))
+                .unwrap();
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/ai/complete")
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"Hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["reply"], "Mock AI reply");
+        mock_server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ai_status_and_sdk_routes_work() {
         let config = test_config(vec!["*".to_string()], vec![]);
         let ai_tempdir = tempdir().expect("tempdir should create");

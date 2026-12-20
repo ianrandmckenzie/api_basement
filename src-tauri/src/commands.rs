@@ -1319,13 +1319,16 @@ fn schema_title_from_name(schema_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn test_root() -> PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("api-basement-app-pack-{unique}"));
+        let unique = TEST_ROOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "api-basement-app-pack-{}-{unique}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         root
     }
@@ -1443,5 +1446,86 @@ mod tests {
         let error = install_app_pack(&root, "unknown").expect_err("unknown pack should fail");
         assert!(error.contains("unknown app pack"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pairing_server_url_is_environment_aware() {
+        let config = AppConfig {
+            branding: api_basement::config::Branding {
+                name: "Test".to_string(),
+                primary_color: "#0ea5e9".to_string(),
+                logo_path: "assets/logo.svg".into(),
+            },
+            custom_css_path: "styles/custom.css".into(),
+            schema_paths: vec![],
+            storage_dir: None,
+            custom_endpoints: vec![],
+            tunnel: api_basement::config::TunnelSettings {
+                domain: Some("localhost".to_string()),
+                subdomain: Some("test".to_string()),
+                ..Default::default()
+            },
+            cors_origins: vec![],
+            app_packs: vec![],
+            compatibility_routes: vec![],
+        };
+        assert_eq!(pairing_server_url(&config), "http://localhost:3000");
+
+        let mut public_config = config;
+        public_config.tunnel.domain = Some("example.com".to_string());
+        public_config.tunnel.subdomain = Some("home".to_string());
+        assert_eq!(
+            pairing_server_url(&public_config),
+            "https://home.example.com"
+        );
+    }
+
+    #[test]
+    fn ai_config_round_trips_without_changing_key() {
+        let root = test_root();
+        let initial = AiConfig {
+            provider: "ollama".to_string(),
+            api_key: String::new(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            model: "llama3.2".to_string(),
+        };
+        write_ai_config(&root, &initial).unwrap();
+        assert_eq!(read_ai_config(&root).unwrap().model, "llama3.2");
+        assert_eq!(read_ai_config(&root).unwrap().provider, "ollama");
+
+        let updated = AiConfig {
+            provider: "openai".to_string(),
+            api_key: "test-key".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+        };
+        write_ai_config(&root, &updated).unwrap();
+        let loaded = read_ai_config(&root).unwrap();
+        assert_eq!(loaded.api_key, "test-key");
+        assert_eq!(loaded.model, "gpt-4o-mini");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provider_base_urls_are_normalized() {
+        assert_eq!(
+            normalized_provider_base_url("ollama", "http://127.0.0.1:11434/"),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            normalized_provider_base_url("anthropic", "anything"),
+            "https://api.anthropic.com"
+        );
+        assert_eq!(
+            normalized_provider_base_url("openai-compatible", "http://localhost:8080/v1/"),
+            "http://localhost:8080/v1"
+        );
+    }
+
+    #[test]
+    fn schema_names_and_titles_are_normalized() {
+        assert_eq!(schema_file_name("My Tasks").unwrap(), "my_tasks.schema.json");
+        assert_eq!(schema_title_from_name("my_tasks"), "My Tasks");
+        assert!(schema_file_name("../bad").is_err());
     }
 }

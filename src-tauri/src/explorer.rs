@@ -304,3 +304,51 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
 fn io_error(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn reload_collection_adds_generated_table_and_selects_it() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path();
+        std::fs::create_dir_all(root.join("schemas")).unwrap();
+        let config_path = root.join("cloud.config.json");
+        std::fs::write(
+            root.join("schemas/generated.schema.json"),
+            r#"{"title":"Generated","type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["name"],"additionalProperties":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "branding":{"name":"Test","primary_color":"#0ea5e9","logo_path":"assets/logo.svg"},
+                "custom_css_path":"styles/custom.css",
+                "schema_paths":["schemas/generated.schema.json"],
+                "custom_endpoints":[],"tunnel":{},"cors_origins":[],"app_packs":[],"compatibility_routes":[]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let config = AppConfig::load(&config_path).unwrap();
+        let explorer = ExplorerState::initialize(config, root.to_path_buf())
+            .await
+            .unwrap();
+
+        let snapshot = explorer.snapshot().await;
+        assert_eq!(snapshot.active_table, "generated");
+        assert!(snapshot
+            .tables
+            .iter()
+            .any(|table| table.schema_name == "generated"));
+
+        explorer
+            .reload_collection(root, "schemas/generated.schema.json")
+            .await
+            .unwrap();
+        let reloaded = explorer.snapshot().await;
+        assert_eq!(reloaded.active_table, "generated");
+    }
+}

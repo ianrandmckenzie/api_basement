@@ -554,10 +554,107 @@ async fn run_ai_command(action: AiActions) -> Result<(), String> {
                     map.insert("model".to_string(), Value::String(model));
                 }
             }
-            println!(
-                "{}",
-                json!({"prompt": prompt, "configuration": value}).to_string()
-            );
+            let provider = value
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("openai");
+            let api_key = value.get("api_key").and_then(Value::as_str).unwrap_or("");
+            let base_url = value.get("base_url").and_then(Value::as_str).unwrap_or("");
+            let model = value.get("model").and_then(Value::as_str).unwrap_or("");
+            if model.trim().is_empty() {
+                return Err("AI model is not configured".to_string());
+            }
+
+            let client = reqwest::Client::new();
+            let reply = match provider {
+                "ollama" => {
+                    let url = format!(
+                        "{}/api/chat",
+                        if base_url.trim().is_empty() {
+                            "http://127.0.0.1:11434"
+                        } else {
+                            base_url.trim_end_matches('/')
+                        }
+                    );
+                    let response = client
+                        .post(url)
+                        .json(&json!({
+                            "model": model,
+                            "messages": [{"role":"user","content":prompt}],
+                            "stream": false
+                        }))
+                        .send()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !response.status().is_success() {
+                        return Err(format!("AI provider returned {}.", response.status()));
+                    }
+                    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+                    value
+                        .pointer("/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("No response was returned.")
+                        .to_string()
+                }
+                "anthropic" => {
+                    let response = client
+                        .post("https://api.anthropic.com/v1/messages")
+                        .header("x-api-key", api_key)
+                        .header("anthropic-version", "2023-06-01")
+                        .json(&json!({
+                            "model": model,
+                            "max_tokens": 4096,
+                            "messages": [{"role":"user","content":prompt}]
+                        }))
+                        .send()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !response.status().is_success() {
+                        return Err(format!("AI provider returned {}.", response.status()));
+                    }
+                    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+                    value
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .and_then(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                                .next()
+                        })
+                        .unwrap_or("No response was returned.")
+                        .to_string()
+                }
+                "openai" | "openai-compatible" => {
+                    let base = if base_url.trim().is_empty() {
+                        "https://api.openai.com/v1"
+                    } else {
+                        base_url.trim_end_matches('/')
+                    };
+                    let response = client
+                        .post(format!("{base}/chat/completions"))
+                        .bearer_auth(api_key)
+                        .json(&json!({
+                            "model": model,
+                            "messages": [{"role":"user","content":prompt}],
+                            "temperature": 0.2
+                        }))
+                        .send()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !response.status().is_success() {
+                        return Err(format!("AI provider returned {}.", response.status()));
+                    }
+                    let value: Value = response.json().await.map_err(|error| error.to_string())?;
+                    value
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("No response was returned.")
+                        .to_string()
+                }
+                _ => return Err("Unsupported AI provider".to_string()),
+            };
+            println!("{reply}");
         }
     }
     Ok(())
@@ -610,4 +707,196 @@ fn run_token_command(action: TokenActions) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use tempfile::tempdir;
+
+    fn write_config(root: &Path) -> PathBuf {
+        let config = root.join("cloud.config.json");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join("styles")).unwrap();
+        std::fs::create_dir_all(root.join("schemas")).unwrap();
+        std::fs::write(root.join("assets/logo.svg"), "<svg></svg>").unwrap();
+        std::fs::write(root.join("styles/custom.css"), "body {}").unwrap();
+        std::fs::write(
+            root.join("schemas/tasks.schema.json"),
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Tasks","type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"done":{"type":"boolean"}},"required":["title"],"additionalProperties":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            serde_json::to_string_pretty(&json!({
+                "branding":{"name":"Test","primary_color":"#0ea5e9","logo_path":"assets/logo.svg"},
+                "custom_css_path":"styles/custom.css",
+                "schema_paths":["schemas/tasks.schema.json"],
+                "custom_endpoints":[],
+                "tunnel":{"mode":"lan","domain":"localhost","subdomain":"test"},
+                "cors_origins":["*"],
+                "app_packs":[],
+                "compatibility_routes":[]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        config
+    }
+
+    #[test]
+    fn cli_parses_all_top_level_groups() {
+        for args in [
+            vec![
+                "api_basement",
+                "record",
+                "list",
+                "--collection",
+                "tasks",
+                "--config",
+                "cloud.config.json",
+            ],
+            vec![
+                "api_basement",
+                "schema",
+                "list",
+                "--config",
+                "cloud.config.json",
+            ],
+            vec!["api_basement", "app-pack", "list"],
+            vec![
+                "api_basement",
+                "tunnel",
+                "status",
+                "--config",
+                "cloud.config.json",
+            ],
+            vec![
+                "api_basement",
+                "ai",
+                "status",
+                "--config",
+                "cloud.config.json",
+            ],
+            vec![
+                "api_basement",
+                "workspace",
+                "export",
+                "--config",
+                "cloud.config.json",
+            ],
+            vec![
+                "api_basement",
+                "token",
+                "list",
+                "--config",
+                "cloud.config.json",
+            ],
+        ] {
+            assert!(Command::try_parse_from(args).is_ok());
+        }
+    }
+
+    #[test]
+    fn schema_file_name_and_title_are_normalized() {
+        assert_eq!(
+            schema_file_name("My Tasks").unwrap(),
+            "my_tasks.schema.json"
+        );
+        assert_eq!(schema_title("my_tasks"), "My Tasks");
+        assert!(schema_file_name("../bad").is_ok());
+    }
+
+    #[test]
+    fn app_pack_list_and_install_are_data_driven() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path();
+        std::fs::create_dir_all(root.join("app_packs")).unwrap();
+        std::fs::write(
+            root.join("app_packs/fixture.json"),
+            serde_json::to_string_pretty(&json!({
+                "id":"fixture","name":"Fixture","description":"Test pack",
+                "collections":[{"name":"notes","schema":{"title":"Notes","type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":true}}],
+                "compatibility_routes":[{"alias":"notes","collection":"notes"}]
+            })).unwrap(),
+        ).unwrap();
+        let packs = app_packs::list_app_packs(&root.join("app_packs")).unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].id, "fixture");
+    }
+
+    #[test]
+    fn tunnel_set_updates_config_preset() {
+        let tempdir = tempdir().unwrap();
+        let config = write_config(tempdir.path());
+        run_tunnel_command(api_basement::cli::TunnelActions::Set {
+            preset: "tailscale".to_string(),
+            hostname: Some("device.tailnet.ts.net".to_string()),
+            token: None,
+            config,
+        })
+        .unwrap();
+        let value: Value = serde_json::from_str(
+            &std::fs::read_to_string(tempdir.path().join("cloud.config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["tunnel"]["mode"], "tailscale");
+        assert_eq!(
+            value["tunnel"]["tailscale_hostname"],
+            "device.tailnet.ts.net"
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_status_reads_local_config() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path();
+        let config = write_config(root);
+        std::fs::create_dir_all(root.join(".cloud-shell")).unwrap();
+        std::fs::write(root.join(".cloud-shell/ai.json"), r#"{"provider":"ollama","api_key":"","base_url":"http://127.0.0.1:11434","model":"llama3.2"}"#).unwrap();
+        run_ai_command(AiActions::Status { config }).await.unwrap();
+    }
+
+    #[test]
+    fn named_token_issue_list_revoke_works() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path();
+        let config = write_config(root);
+        run_token_command(TokenActions::Issue {
+            name: "CLI Phone".to_string(),
+            config: config.clone(),
+        })
+        .unwrap();
+        let manager = auth::AuthManager::load_or_create(Some(root)).unwrap();
+        let tokens = manager.list_app_tokens().unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(manager.revoke_app_token(&tokens[0].id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn record_crud_helpers_round_trip() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path();
+        let config = write_config(root);
+        run_record_command(RecordActions::Create {
+            collection: "tasks".to_string(),
+            json: r#"{"title":"CLI task","done":false}"#.to_string(),
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+        let loaded = AppConfig::load(&config).unwrap();
+        let engine = open_storage_engine(&loaded, &config).await.unwrap();
+        let records = engine.list_records("tasks").await.unwrap();
+        assert_eq!(records.len(), 1);
+        let id = records[0]["id"].as_str().unwrap().to_string();
+        run_record_command(RecordActions::Delete {
+            collection: "tasks".to_string(),
+            id,
+            config,
+        })
+        .await
+        .unwrap();
+    }
 }
